@@ -1,0 +1,82 @@
+<!DOCTYPE html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Strava ML Race Predictor</title>
+    <link
+      rel="stylesheet"
+      href="{{ url_for('static', filename='style.css') }}"
+    />
+  </head>
+  <body>
+    <div class="container">
+      <h1>🏃 Strava ML Race Predictor</h1>
+      <p class="subtitle">Predict your race times using machine learning</p>
+
+      <div id="auth-card" class="card" style="display: none">
+        <h2 id="auth-title">Checking authentication...</h2>
+        <p id="auth-message">Please wait while we check your connection.</p>
+        <div id="auth-buttons"></div>
+      </div>
+
+      <div class="info">
+        <h3>How it works:</h3>
+        <ol>
+          <li>Connect your Strava account</li>
+          <li>Fetch your last 1,000 running activities</li>
+          <li>We'll analyze your training data and predict your race times</li>
+        </ol>
+      </div>
+    </div>
+
+    <script>
+      // Check authentication status on page load
+      async function checkAuthStatus() {
+        const authCard = document.getElementById("auth-card");
+        const authTitle = document.getElementById("auth-title");
+        const authMessage = document.getElementById("auth-message");
+        const authButtons = document.getElementById("auth-buttons");
+
+        try {
+          const response = await fetch("/api/auth-status");
+          const data = await response.json();
+
+          authCard.style.display = "block";
+
+          if (data.authenticated) {
+            authTitle.textContent = "✅ Connected to Strava";
+            authMessage.textContent =
+              "Your Strava account is connected. You can now fetch your activities.";
+            authButtons.innerHTML = `
+              <div class="button-group">
+                <a href="{{ url_for('progress') }}" class="button primary">Start Fetching Activities</a>
+                <a href="{{ url_for('dashboard') }}" class="button primary">View Dashboard</a>
+                <a href="{{ url_for('auth') }}" class="button secondary">Reconnect Account</a>
+              </div>
+            `;
+          } else {
+            authTitle.textContent = "Connect Your Strava Account";
+            authMessage.textContent =
+              "To get started, connect your Strava account to fetch your activity data.";
+            authButtons.innerHTML = `
+              <a href="{{ url_for('auth') }}" class="button primary">Connect Strava</a>
+            `;
+          }
+        } catch (error) {
+          console.error("Error checking auth status:", error);
+          authCard.style.display = "block";
+          authTitle.textContent = "Connect Your Strava Account";
+          authMessage.textContent =
+            "To get started, connect your Strava account to fetch your activity data.";
+          authButtons.innerHTML = `
+            <a href="{{ url_for('auth') }}" class="button primary">Connect Strava</a>
+          `;
+        }
+      }
+
+      // Check auth status when page loads
+      checkAuthStatus();
+    </script>
+  </body>
+</html>

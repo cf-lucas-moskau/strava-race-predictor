@@ -1,0 +1,922 @@
+<!DOCTYPE html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Data Dashboard - Strava ML</title>
+    <link
+      rel="stylesheet"
+      href="{{ url_for('static', filename='style.css') }}"
+    />
+  </head>
+  <body>
+    <div class="container">
+      <h1>📊 Data Transformation Dashboard</h1>
+      <p class="subtitle">View extracted and processed activity data</p>
+
+      <div class="card">
+        <h2>Transform Activities</h2>
+        <p>Process raw activity data and extract features (laps, intervals, heart rate zones).</p>
+        <div class="button-group">
+          <button id="transform-btn" class="button primary" onclick="startTransform()">Transform Activities</button>
+          <a href="{{ url_for('index') }}" class="button secondary">Back to Home</a>
+        </div>
+        <div id="transform-status" style="margin-top: 20px;"></div>
+      </div>
+
+      <div id="stats-section" class="card" style="display: none;">
+        <h2>Transformation Statistics</h2>
+        <div id="stats-content"></div>
+      </div>
+
+      <div id="no-data-section" class="card">
+        <h2>📋 No Processed Data Yet</h2>
+        <p>No activities have been processed yet. Click "Transform Activities" above to start processing your raw activity data.</p>
+        <p><strong>What will be extracted:</strong></p>
+        <ul>
+          <li>Activity-level metrics (distance, pace, elevation, heart rate)</li>
+          <li>Lap-by-lap breakdowns</li>
+          <li>Detected interval workouts</li>
+          <li>Heart rate zone analysis</li>
+        </ul>
+      </div>
+
+      <div id="dataframes-section" class="card" style="display: none;">
+        <h2>Extracted Data</h2>
+        <div id="dataframes-content"></div>
+      </div>
+
+      <div id="hr-analysis-section" class="card" style="display: none;">
+        <h2>❤️ Heart Rate Analysis</h2>
+        <div id="hr-analysis-content"></div>
+      </div>
+
+      <div id="features-section" class="card" style="display: none;">
+        <h2>🔧 Engineered Features</h2>
+        <p>ML features created from processed activity data</p>
+        <div id="features-content"></div>
+      </div>
+
+      <div id="races-section" class="card" style="display: none;">
+        <h2>🏁 Identified Races</h2>
+        <p>Activities identified as races (used for threshold HR estimation)</p>
+        <div id="races-content"></div>
+      </div>
+
+      <div id="inspect-section" class="card" style="display: none;">
+        <h2>🔍 Inspect Activity Data</h2>
+        <p>Search for an activity to inspect its laps, intervals, and pattern detection.</p>
+        
+        <div style="margin: 20px 0;">
+          <label for="activity-search" style="display: block; margin-bottom: 10px; font-weight: 600;">
+            Search Activity:
+          </label>
+          <input 
+            type="text" 
+            id="activity-search" 
+            placeholder="Type to search by activity name..."
+            style="width: 100%; padding: 10px; font-size: 14px; border-radius: 4px; border: 1px solid #ddd; box-sizing: border-box;"
+            autocomplete="off"
+          />
+          <div id="activity-results" style="display: none; margin-top: 10px; max-height: 300px; overflow-y: auto; border: 1px solid #ddd; border-radius: 4px; background: white;">
+            <!-- Search results will appear here -->
+          </div>
+        </div>
+
+        <div id="inspect-content"></div>
+      </div>
+    </div>
+
+    <script>
+      let pollInterval;
+
+      function startTransform() {
+        const btn = document.getElementById('transform-btn');
+        const statusDiv = document.getElementById('transform-status');
+        
+        btn.disabled = true;
+        btn.textContent = 'Transforming...';
+        statusDiv.innerHTML = '<p>Starting transformation...</p>';
+
+        fetch('/api/transform', { method: 'POST' })
+          .then(response => response.json())
+          .then(data => {
+            if (data.error) {
+              statusDiv.innerHTML = `<p class="error">Error: ${data.error}</p>`;
+              btn.disabled = false;
+              btn.textContent = 'Transform Activities';
+            } else {
+              statusDiv.innerHTML = '<p>Transformation started. Processing activities...</p>';
+              pollTransformStatus();
+            }
+          })
+          .catch(error => {
+            console.error('Error starting transform:', error);
+            statusDiv.innerHTML = `<p class="error">Error: ${error.message}</p>`;
+            btn.disabled = false;
+            btn.textContent = 'Transform Activities';
+          });
+      }
+
+      function pollTransformStatus() {
+        if (pollInterval) {
+          clearInterval(pollInterval);
+        }
+
+        pollInterval = setInterval(() => {
+          fetch('/api/transform-status')
+            .then(response => response.json())
+            .then(data => {
+              updateTransformStatus(data);
+              
+              if (data.status === 'complete' || data.status === 'error') {
+                clearInterval(pollInterval);
+                pollInterval = null;
+                
+                if (data.status === 'complete') {
+                  updateTransformStatus(data);
+                  loadDashboardData();
+                }
+              }
+            })
+            .catch(error => {
+              console.error('Error checking transform status:', error);
+            });
+        }, 1000);
+      }
+
+      function updateTransformStatus(data) {
+        const statusDiv = document.getElementById('transform-status');
+        const btn = document.getElementById('transform-btn');
+        const statsSection = document.getElementById('stats-section');
+        const statsContent = document.getElementById('stats-content');
+
+        if (data.status === 'processing') {
+          statusDiv.innerHTML = '<p>🔄 Processing activities...</p>';
+        } else if (data.status === 'complete') {
+          statusDiv.innerHTML = '<p class="success">✅ Transformation complete!</p>';
+          btn.disabled = false;
+          btn.textContent = 'Transform Activities';
+          
+          if (data.stats) {
+            statsSection.style.display = 'block';
+            statsContent.innerHTML = `
+              <div class="stats-grid">
+                <div class="stat-item">
+                  <div class="stat-value">${data.stats.total_activities || 0}</div>
+                  <div class="stat-label">Total Activities</div>
+                </div>
+                <div class="stat-item">
+                  <div class="stat-value">${data.stats.processed || 0}</div>
+                  <div class="stat-label">Processed</div>
+                </div>
+                <div class="stat-item">
+                  <div class="stat-value">${data.stats.with_laps || 0}</div>
+                  <div class="stat-label">With Laps</div>
+                </div>
+                <div class="stat-item">
+                  <div class="stat-value">${data.stats.with_intervals || 0}</div>
+                  <div class="stat-label">With Intervals</div>
+                </div>
+                <div class="stat-item">
+                  <div class="stat-value">${data.stats.with_hr || 0}</div>
+                  <div class="stat-label">With Heart Rate</div>
+                </div>
+                <div class="stat-item">
+                  <div class="stat-value">${data.stats.races_identified || 0}</div>
+                  <div class="stat-label">Races Identified</div>
+                </div>
+                <div class="stat-item">
+                  <div class="stat-value">${data.stats.errors || 0}</div>
+                  <div class="stat-label">Errors</div>
+                </div>
+              </div>
+            `;
+          }
+        } else if (data.status === 'error') {
+          statusDiv.innerHTML = `<p class="error">❌ Error: ${data.error || 'Unknown error'}</p>`;
+          btn.disabled = false;
+          btn.textContent = 'Transform Activities';
+        }
+      }
+
+      function loadDashboardData() {
+        fetch('/api/dashboard-data')
+          .then(response => {
+            if (!response.ok) {
+              throw new Error(`HTTP error! status: ${response.status}`);
+            }
+            return response.json();
+          })
+          .then(data => {
+            console.log('Dashboard data loaded:', data);
+            
+            if (data.error) {
+              console.error('Error loading dashboard data:', data.error);
+              if (data.traceback) {
+                console.error('Traceback:', data.traceback);
+              }
+              const noDataSection = document.getElementById('no-data-section');
+              noDataSection.innerHTML = `
+                <h2>❌ Error Loading Data</h2>
+                <p class="error">Error: ${data.error}</p>
+                <p>Check the browser console for more details.</p>
+              `;
+              return;
+            }
+
+            const noDataSection = document.getElementById('no-data-section');
+            const section = document.getElementById('dataframes-section');
+            const content = document.getElementById('dataframes-content');
+
+            if (data.dataframes && Object.keys(data.dataframes).length > 0) {
+              console.log('Found dataframes:', Object.keys(data.dataframes));
+              // Hide "no data" message and show data
+              noDataSection.style.display = 'none';
+              section.style.display = 'block';
+              // Show inspect section when we have data
+              document.getElementById('inspect-section').style.display = 'block';
+              
+              let html = '';
+              for (const [name, info] of Object.entries(data.dataframes)) {
+                html += `
+                  <div class="dataframe-card">
+                    <h3>${name.charAt(0).toUpperCase() + name.slice(1)}</h3>
+                    <p><strong>Records:</strong> ${info.count}</p>
+                    <p><strong>Columns:</strong> ${info.columns.join(', ')}</p>
+                    <details>
+                      <summary>Sample Data (first 5 rows)</summary>
+                      <div class="table-container">
+                        <table class="data-table">
+                          <thead>
+                            <tr>
+                              ${info.columns.map(col => `<th>${col}</th>`).join('')}
+                            </tr>
+                          </thead>
+                          <tbody>
+                            ${info.sample.map(row => `
+                              <tr>
+                                ${info.columns.map(col => `<td>${formatValue(row[col])}</td>`).join('')}
+                              </tr>
+                            `).join('')}
+                          </tbody>
+                        </table>
+                      </div>
+                    </details>
+                  </div>
+                `;
+              }
+              
+              content.innerHTML = html;
+              
+              // Load and display race information
+              loadRacesData();
+              
+              // Load HR analysis and features
+              loadHRAnalysis();
+              loadFeatures();
+            } else {
+              console.log('No dataframes found in response');
+              // Show "no data" message and hide data section
+              noDataSection.style.display = 'block';
+              section.style.display = 'none';
+              document.getElementById('inspect-section').style.display = 'none';
+              document.getElementById('races-section').style.display = 'none';
+            }
+          })
+          .catch(error => {
+            console.error('Error loading dashboard data:', error);
+            const noDataSection = document.getElementById('no-data-section');
+            noDataSection.innerHTML = `
+              <h2>❌ Error Loading Data</h2>
+              <p class="error">Error: ${error.message}</p>
+              <p>Check the browser console for more details.</p>
+            `;
+          });
+      }
+
+      function formatValue(value) {
+        if (value === null || value === undefined) return '-';
+        if (typeof value === 'number') {
+          if (Number.isInteger(value)) return value;
+          return value.toFixed(2);
+        }
+        if (typeof value === 'string' && value.length > 50) {
+          return value.substring(0, 50) + '...';
+        }
+        return value;
+      }
+
+      let allActivities = [];
+
+      function loadActivityList() {
+        fetch('/api/activity-list')
+          .then(response => {
+            if (!response.ok) {
+              throw new Error(`HTTP error! status: ${response.status}`);
+            }
+            return response.json();
+          })
+          .then(data => {
+            console.log('Activity list loaded:', data);
+            
+            if (data.error) {
+              console.error('Error loading activity list:', data.error);
+              if (data.traceback) {
+                console.error('Traceback:', data.traceback);
+              }
+              return;
+            }
+
+            if (data.activities && data.activities.length > 0) {
+              console.log(`Loaded ${data.activities.length} activities`);
+              allActivities = data.activities;
+              
+              // Show inspect section only if we have processed data
+              const dataframesSection = document.getElementById('dataframes-section');
+              if (dataframesSection && dataframesSection.style.display !== 'none') {
+                document.getElementById('inspect-section').style.display = 'block';
+              }
+            } else {
+              console.log('No activities found');
+              document.getElementById('inspect-section').style.display = 'none';
+            }
+          })
+          .catch(error => {
+            console.error('Error loading activity list:', error);
+          });
+      }
+
+      function searchActivities(query) {
+        const resultsDiv = document.getElementById('activity-results');
+        
+        if (!query || query.trim().length < 2) {
+          resultsDiv.style.display = 'none';
+          return;
+        }
+
+        const searchTerm = query.toLowerCase().trim();
+        const filtered = allActivities.filter(activity => {
+          const name = (activity.name || '').toLowerCase();
+          return name.includes(searchTerm);
+        });
+
+        if (filtered.length === 0) {
+          resultsDiv.innerHTML = '<div style="padding: 10px; color: #666;">No activities found</div>';
+          resultsDiv.style.display = 'block';
+          return;
+        }
+
+        // Show max 20 results
+        const displayResults = filtered.slice(0, 20);
+        let html = '';
+        displayResults.forEach(activity => {
+          const intervalBadge = activity.has_intervals ? ' 🎯' : '';
+          const date = activity.start_date ? new Date(activity.start_date).toLocaleDateString() : '';
+          const distance = activity.distance ? `${activity.distance.toFixed(2)} km` : '';
+          html += `
+            <div class="activity-result-item" data-activity-id="${activity.id}" style="padding: 10px; border-bottom: 1px solid #eee; cursor: pointer; transition: background 0.2s;">
+              <div style="font-weight: 600; color: #333;">${activity.name}${intervalBadge}</div>
+              <div style="font-size: 0.9em; color: #666; margin-top: 4px;">${distance} • ${date}</div>
+            </div>
+          `;
+        });
+
+        if (filtered.length > 20) {
+          html += `<div style="padding: 10px; color: #666; font-style: italic;">... and ${filtered.length - 20} more. Refine your search.</div>`;
+        }
+
+        resultsDiv.innerHTML = html;
+        resultsDiv.style.display = 'block';
+
+        // Add click handlers
+        resultsDiv.querySelectorAll('.activity-result-item').forEach(item => {
+          item.addEventListener('mouseenter', function() {
+            this.style.background = '#f0f0f0';
+          });
+          item.addEventListener('mouseleave', function() {
+            this.style.background = 'white';
+          });
+          item.addEventListener('click', function() {
+            const activityId = parseInt(this.getAttribute('data-activity-id'));
+            inspectActivity(activityId);
+            document.getElementById('activity-search').value = '';
+            resultsDiv.style.display = 'none';
+          });
+        });
+      }
+
+      function loadRacesData() {
+        console.log('Loading races data...');
+        
+        const racesSection = document.getElementById('races-section');
+        const racesContent = document.getElementById('races-content');
+        
+        if (!racesSection || !racesContent) {
+          console.error('Races section elements not found');
+          return;
+        }
+            
+        // Fetch full activities list to get all races
+        fetch('/api/activity-list')
+          .then(response => response.json())
+          .then(activityData => {
+            console.log('Activity list response:', activityData);
+            
+            if (activityData.error) {
+              console.error('Error in activity list:', activityData.error);
+              return;
+            }
+            
+            if (!activityData.activities) {
+              console.warn('No activities in response');
+              return;
+            }
+
+            const races = activityData.activities.filter(a => a.is_race);
+            
+            console.log(`Found ${races.length} races`);
+                
+            if (races.length > 0) {
+              racesSection.style.display = 'block';
+                  
+                  let html = `
+                    <p><strong id="race-count">Total races identified: ${races.length}</strong></p>
+                    <div style="margin: 10px 0;">
+                      <label>Show: </label>
+                      <select id="races-per-page" onchange="updateRacesDisplay()">
+                        <option value="20">20 races</option>
+                        <option value="50">50 races</option>
+                        <option value="100" selected>100 races</option>
+                        <option value="all">All races</option>
+                      </select>
+                    </div>
+                    <div class="table-container" style="margin-top: 15px;">
+                      <table class="data-table">
+                        <thead>
+                          <tr>
+                            <th>Name</th>
+                            <th>Distance</th>
+                            <th>Date</th>
+                            <th>Type</th>
+                            <th>Action</th>
+                          </tr>
+                        </thead>
+                        <tbody id="races-table-body">
+                  `;
+                  
+                  // Store all races globally for pagination
+                  window.allRaces = races;
+                  
+                  // Show first 100 by default
+                  const displayLimit = 100;
+                  races.slice(0, Math.min(displayLimit, races.length)).forEach(race => {
+                    const date = race.start_date ? new Date(race.start_date).toLocaleDateString() : 'N/A';
+                    const distance = race.distance ? `${race.distance.toFixed(2)} km` : 'N/A';
+                    html += `
+                      <tr>
+                        <td style="cursor: pointer;" onclick="inspectActivity(${race.id})">${race.name}</td>
+                        <td>${distance}</td>
+                        <td>${date}</td>
+                        <td>${race.distance ? getRaceType(race.distance) : 'N/A'}</td>
+                        <td>
+                          <button class="remove-race-btn" onclick="unmarkRace(${race.id}, event)" title="Remove from races">
+                            ❌ Remove
+                          </button>
+                        </td>
+                      </tr>
+                    `;
+                  });
+                  
+                  html += `
+                        </tbody>
+                      </table>
+                    </div>
+                  `;
+                  
+              racesContent.innerHTML = html;
+              updateRacesDisplay();
+            } else {
+              console.log('No races found, hiding section');
+              racesSection.style.display = 'none';
+            }
+          })
+          .catch(error => {
+            console.error('Error loading races:', error);
+            racesContent.innerHTML = `<p class="error">Error loading races: ${error.message}</p>`;
+          });
+      }
+
+      function getRaceType(distance) {
+        if (distance >= 4.8 && distance <= 5.2) return '5K';
+        if (distance >= 9.8 && distance <= 10.2) return '10K';
+        if (distance >= 14.8 && distance <= 15.2) return '15K';
+        if (distance >= 20.8 && distance <= 21.4) return 'Half Marathon';
+        if (distance >= 41.8 && distance <= 42.6) return 'Marathon';
+        if (distance >= 49.5 && distance <= 50.5) return '50K';
+        return 'Other';
+      }
+
+      function updateRacesDisplay() {
+        if (!window.allRaces) return;
+        
+        const select = document.getElementById('races-per-page');
+        const tbody = document.getElementById('races-table-body');
+        const countElem = document.getElementById('race-count');
+        
+        if (!select || !tbody) return;
+        
+        const limit = select.value === 'all' ? window.allRaces.length : parseInt(select.value);
+        const races = window.allRaces.slice(0, limit);
+        
+        let html = '';
+        races.forEach(race => {
+          const date = race.start_date ? new Date(race.start_date).toLocaleDateString() : 'N/A';
+          const distance = race.distance ? `${race.distance.toFixed(2)} km` : 'N/A';
+          html += `
+            <tr>
+              <td style="cursor: pointer;" onclick="inspectActivity(${race.id})">${race.name}</td>
+              <td>${distance}</td>
+              <td>${date}</td>
+              <td>${race.distance ? getRaceType(race.distance) : 'N/A'}</td>
+              <td>
+                <button class="remove-race-btn" onclick="unmarkRace(${race.id}, event)" title="Remove from races">
+                  ❌ Remove
+                </button>
+              </td>
+            </tr>
+          `;
+        });
+        
+        tbody.innerHTML = html;
+        
+        if (countElem) {
+          countElem.textContent = `Total races identified: ${window.allRaces.length}`;
+        }
+      }
+
+      function unmarkRace(activityId, event) {
+        if (event) event.stopPropagation(); // Prevent row click
+        
+        // Find and immediately remove the row (optimistic update)
+        const row = event.target.closest('tr');
+        if (row) {
+          row.style.opacity = '0.5';
+          row.style.transition = 'opacity 0.3s';
+        }
+        
+        fetch('/api/mark-race', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ activity_id: activityId, is_race: false })
+        })
+          .then(response => response.json())
+          .then(data => {
+            if (data.error) {
+              alert('Error: ' + data.error);
+              // Restore row if error
+              if (row) row.style.opacity = '1';
+            } else {
+              // Remove the row from DOM
+              if (row) {
+                row.remove();
+                // Update count
+                const remaining = document.querySelectorAll('#races-content tbody tr').length;
+                const countText = document.querySelector('#races-content p strong');
+                if (countText) {
+                  countText.textContent = `Total races identified: ${remaining}`;
+                }
+                // Show message if no more races
+                if (remaining === 0) {
+                  document.getElementById('races-section').style.display = 'none';
+                }
+              }
+            }
+          })
+          .catch(error => {
+            console.error('Error unmarking race:', error);
+            alert('Error unmarking race: ' + error.message);
+            // Restore row if error
+            if (row) row.style.opacity = '1';
+          });
+      }
+
+      function loadHRAnalysis() {
+        fetch('/api/hr-analysis')
+          .then(response => response.json())
+          .then(data => {
+            if (data.error) {
+              console.error('Error loading HR analysis:', data.error);
+              return;
+            }
+
+            const section = document.getElementById('hr-analysis-section');
+            const content = document.getElementById('hr-analysis-content');
+
+            if (data.threshold_hr || data.training_distribution) {
+              section.style.display = 'block';
+              
+              let html = '';
+              
+              if (data.threshold_hr) {
+                html += `
+                  <div class="hr-info-card">
+                    <h3>Estimated Threshold Heart Rate</h3>
+                    <p class="threshold-hr">${Math.round(data.threshold_hr)} bpm</p>
+                    <p class="info-text">Estimated from race activities (10K, 15K, Half Marathon)</p>
+                  </div>
+                `;
+              } else {
+                html += `
+                  <div class="hr-info-card warning">
+                    <h3>Threshold HR Not Available</h3>
+                    <p>Need race activities with heart rate data to estimate threshold HR.</p>
+                  </div>
+                `;
+              }
+
+              if (data.training_distribution && Object.keys(data.training_distribution).length > 0) {
+                const dist = data.training_distribution;
+                html += `
+                  <div class="training-dist-card">
+                    <h3>Training Distribution (Last ${dist.days_analyzed || 30} days)</h3>
+                    <p><strong>Total Activities:</strong> ${dist.total_activities || 0}</p>
+                    <p><strong>Activities with HR:</strong> ${dist.activities_with_hr || 0}</p>
+                `;
+                
+                if (dist.zone_distribution) {
+                  html += '<h4>Time in HR Zones:</h4><ul>';
+                  for (const [zone, pct] of Object.entries(dist.zone_distribution)) {
+                    html += `<li><strong>${zone}:</strong> ${pct.toFixed(1)}%</li>`;
+                  }
+                  html += '</ul>';
+                }
+                
+                if (dist.primary_training_type) {
+                  html += `<p><strong>Primary Training Type:</strong> ${dist.primary_training_type}</p>`;
+                }
+                
+                html += '</div>';
+              }
+
+              content.innerHTML = html;
+            } else {
+              section.style.display = 'none';
+            }
+          })
+          .catch(error => {
+            console.error('Error loading HR analysis:', error);
+          });
+      }
+
+      function loadFeatures() {
+        fetch('/api/features')
+          .then(response => response.json())
+          .then(data => {
+            if (data.error) {
+              console.error('Error loading features:', data.error);
+              return;
+            }
+
+            const section = document.getElementById('features-section');
+            const content = document.getElementById('features-content');
+
+            if (data.total_activities > 0) {
+              section.style.display = 'block';
+              
+              let html = `
+                <div class="features-summary">
+                  <p><strong>Total Activities:</strong> ${data.total_activities}</p>
+                  <p><strong>Total Features:</strong> ${data.total_features}</p>
+                </div>
+                
+                <details>
+                  <summary>Feature List (${data.feature_columns.length} features)</summary>
+                  <div class="feature-list">
+                    ${data.feature_columns.map(col => `<span class="feature-tag">${col}</span>`).join('')}
+                  </div>
+                </details>
+              `;
+
+              if (data.sample && data.sample.length > 0) {
+                html += `
+                  <details>
+                    <summary>Sample Features (first 10 activities)</summary>
+                    <div class="table-container">
+                      <table class="data-table">
+                        <thead>
+                          <tr>
+                            ${Object.keys(data.sample[0]).slice(0, 15).map(col => `<th>${col}</th>`).join('')}
+                          </tr>
+                        </thead>
+                        <tbody>
+                          ${data.sample.map(row => `
+                            <tr>
+                              ${Object.keys(row).slice(0, 15).map(col => `<td>${formatValue(row[col])}</td>`).join('')}
+                            </tr>
+                          `).join('')}
+                        </tbody>
+                      </table>
+                    </div>
+                    <p class="info-text">Showing first 15 columns. Total: ${Object.keys(data.sample[0]).length} columns.</p>
+                  </details>
+                `;
+              }
+
+              if (data.statistics && Object.keys(data.statistics).length > 0) {
+                html += `
+                  <details>
+                    <summary>Feature Statistics</summary>
+                    <div class="table-container">
+                      <table class="data-table">
+                        <thead>
+                          <tr>
+                            <th>Feature</th>
+                            <th>Mean</th>
+                            <th>Min</th>
+                            <th>Max</th>
+                          </tr>
+                        </thead>
+                        <tbody>
+                          ${Object.entries(data.statistics).map(([name, stats]) => `
+                            <tr>
+                              <td>${name}</td>
+                              <td>${formatValue(stats.mean)}</td>
+                              <td>${formatValue(stats.min)}</td>
+                              <td>${formatValue(stats.max)}</td>
+                            </tr>
+                          `).join('')}
+                        </tbody>
+                      </table>
+                    </div>
+                  </details>
+                `;
+              }
+
+              content.innerHTML = html;
+            } else {
+              section.style.display = 'none';
+            }
+          })
+          .catch(error => {
+            console.error('Error loading features:', error);
+          });
+      }
+
+      function inspectActivity(activityId) {
+        const content = document.getElementById('inspect-content');
+        content.innerHTML = '<p>Loading activity data...</p>';
+
+        fetch(`/api/inspect-activity/${activityId}`)
+          .then(response => response.json())
+          .then(data => {
+            if (data.error) {
+              content.innerHTML = `<p class="error">Error: ${data.error}</p>`;
+              return;
+            }
+
+            let html = `
+              <div class="inspect-activity-info">
+                <h3>${data.activity.name || `Activity ${data.activity.id}`}</h3>
+                <p><strong>Distance:</strong> ${data.activity.distance?.toFixed(2) || 'N/A'} km</p>
+                <p><strong>Date:</strong> ${data.activity.start_date ? new Date(data.activity.start_date).toLocaleString() : 'N/A'}</p>
+                <p><strong>Average HR:</strong> ${data.activity.average_heartrate || 'N/A'} bpm</p>
+              </div>
+            `;
+
+            // Show race identification
+            if (data.race_info) {
+              if (data.race_info.is_race) {
+                html += `
+                  <div class="inspect-section-card success">
+                    <h4>🏁 Race Activity Identified</h4>
+                    <p><strong>Race Type:</strong> ${data.race_info.race_type || 'Unknown'}</p>
+                    <p><strong>Confidence:</strong> ${(data.race_info.confidence * 100).toFixed(0)}%</p>
+                    ${data.race_info.reasons ? `<p><strong>Reasons:</strong> ${data.race_info.reasons}</p>` : ''}
+                  </div>
+                `;
+              } else {
+                html += `
+                  <div class="inspect-section-card">
+                    <h4>🏃 Training Run</h4>
+                    <p>This activity was not identified as a race.</p>
+                  </div>
+                `;
+              }
+            }
+
+            // Show interval pattern detection result
+            if (data.interval_pattern) {
+              html += `
+                <div class="inspect-section-card success">
+                  <h4>✅ Interval Pattern Detected</h4>
+                  <p><strong>Number of intervals:</strong> ${data.interval_pattern.num_intervals}</p>
+                  <p><strong>Interval lap indices:</strong> ${data.interval_pattern.interval_lap_indices.join(', ')}</p>
+                  <p><strong>Recovery lap indices:</strong> ${data.interval_pattern.recovery_lap_indices.join(', ')}</p>
+                  <p><strong>Average interval pace:</strong> ${data.interval_pattern.average_interval_pace_ms ? (1000 / data.interval_pattern.average_interval_pace_ms / 60).toFixed(2) : 'N/A'} min/km</p>
+                  <p><strong>Average interval HR:</strong> ${data.interval_pattern.average_interval_heartrate?.toFixed(0) || 'N/A'} bpm</p>
+                </div>
+              `;
+            } else if (data.laps && data.laps.length > 0) {
+              html += `
+                <div class="inspect-section-card">
+                  <h4>ℹ️ No Interval Pattern Detected</h4>
+                  <p>This activity has ${data.laps.length} lap(s) but no clear interval pattern was detected.</p>
+                </div>
+              `;
+            }
+
+            // Show laps table
+            if (data.laps && data.laps.length > 0) {
+              html += `
+                <div class="inspect-section-card">
+                  <h4>Laps (${data.laps.length})</h4>
+                  <div class="table-container">
+                    <table class="data-table">
+                      <thead>
+                        <tr>
+                          <th>Lap</th>
+                          <th>Distance (km)</th>
+                          <th>Time (s)</th>
+                          <th>Pace (min/km)</th>
+                          <th>Avg HR</th>
+                          <th>Max HR</th>
+                        </tr>
+                      </thead>
+                      <tbody>
+                        ${data.laps.map(lap => {
+                          const pace = lap.average_speed > 0 ? (1000 / lap.average_speed / 60).toFixed(2) : 'N/A';
+                          const isInterval = data.interval_pattern && data.interval_pattern.interval_lap_indices.includes(lap.lap_index);
+                          const isRecovery = data.interval_pattern && data.interval_pattern.recovery_lap_indices.includes(lap.lap_index);
+                          let rowClass = '';
+                          if (isInterval) rowClass = 'interval-lap';
+                          if (isRecovery) rowClass = 'recovery-lap';
+                          return `
+                            <tr class="${rowClass}">
+                              <td>${lap.lap_index}${isInterval ? ' 🎯' : ''}${isRecovery ? ' 🐌' : ''}</td>
+                              <td>${lap.distance?.toFixed(2) || 'N/A'}</td>
+                              <td>${lap.elapsed_time || 'N/A'}</td>
+                              <td>${pace}</td>
+                              <td>${lap.average_heartrate || 'N/A'}</td>
+                              <td>${lap.max_heartrate || 'N/A'}</td>
+                            </tr>
+                          `;
+                        }).join('')}
+                      </tbody>
+                    </table>
+                  </div>
+                </div>
+              `;
+            }
+
+            content.innerHTML = html;
+          })
+          .catch(error => {
+            console.error('Error inspecting activity:', error);
+            content.innerHTML = `<p class="error">Error: ${error.message}</p>`;
+          });
+      }
+
+      // Load dashboard data on page load
+      window.addEventListener('load', () => {
+        // Check if transformation is in progress
+        fetch('/api/transform-status')
+          .then(response => response.json())
+          .then(data => {
+            if (data.status === 'processing') {
+              pollTransformStatus();
+            } else if (data.status === 'complete') {
+              updateTransformStatus(data);
+              loadDashboardData();
+            }
+          });
+
+        // Load existing data
+        loadDashboardData();
+        
+        // Load activity list for inspection
+        loadActivityList();
+        
+        // Set up activity search
+        const searchInput = document.getElementById('activity-search');
+        let searchTimeout;
+        searchInput.addEventListener('input', function() {
+          clearTimeout(searchTimeout);
+          searchTimeout = setTimeout(() => {
+            searchActivities(this.value);
+          }, 300); // Debounce search
+        });
+
+        // Close results when clicking outside
+        document.addEventListener('click', function(event) {
+          const searchContainer = document.getElementById('activity-search').closest('div');
+          const resultsDiv = document.getElementById('activity-results');
+          if (!searchContainer.contains(event.target)) {
+            resultsDiv.style.display = 'none';
+          }
+        });
+      });
+    </script>
+  </body>
+</html>
+
