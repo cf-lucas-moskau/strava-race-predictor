@@ -8,156 +8,257 @@
 </head>
 <body>
     <div class="container">
-        <h1>📥 Fetching Activities</h1>
-        
+        <h1>📥 Fetch Activities</h1>
+
+        <div class="card">
+            <h2>Select athletes to fetch</h2>
+            {% if athletes %}
+            <form id="athlete-select-form">
+                <div class="checkbox-grid">
+                    {% for athlete in athletes %}
+                    <label class="checkbox-option">
+                        <input type="checkbox" name="athlete_ids" value="{{ athlete.athlete_id }}" checked />
+                        <span>
+                            {{ athlete.display_name or athlete.athlete_id }}
+                            <small>(ID: {{ athlete.athlete_id }})</small>
+                        </span>
+                    </label>
+                    {% endfor %}
+                </div>
+            </form>
+            {% else %}
+            <p>No athletes configured yet. Add them on the home page.</p>
+            {% endif %}
+            <div class="button-group">
+                <a href="{{ url_for('index') }}" class="button secondary">Back to Home</a>
+                <button id="start-fetch-btn" class="button primary" onclick="startFetch(event)" {% if not athletes %}disabled{% endif %}>Start Fetch</button>
+            </div>
+        </div>
+
         <div class="card">
             <div id="status-section">
                 <h2 id="status-text">Initializing...</h2>
-                <div class="progress-bar-container">
-                    <div class="progress-bar" id="progress-bar"></div>
-                </div>
-                <p id="progress-text">0 / 0 activities</p>
+                <p id="status-detail" class="status-detail"></p>
             </div>
-            
+            <div id="athlete-progress-container" class="athlete-progress-grid"></div>
             <div id="error-section" class="error" style="display: none;">
                 <h3>Error</h3>
                 <p id="error-message"></p>
             </div>
-            
+        </div>
+
+        <div class="card">
+            <h3>Recent Activity Status</h3>
             <div id="activities-list" class="activities-list">
-                <h3>Activity Status</h3>
                 <div id="activities-container"></div>
             </div>
-        </div>
-        
-        <div class="button-group">
-            <a href="{{ url_for('index') }}" class="button secondary">Back to Home</a>
-            <button id="start-fetch-btn" class="button primary" onclick="startFetch()">Start Fetch</button>
         </div>
     </div>
     
     <script>
         let pollInterval;
-        
+
         function updateProgress() {
             fetch('/api/progress')
                 .then(response => response.json())
                 .then(data => {
                     updateUI(data);
-                    
-                    // Continue polling if still fetching
-                    if (data.status === 'fetching_list' || data.status === 'fetching_details') {
+                    if (data.status === 'running') {
                         if (!pollInterval) {
-                            pollInterval = setInterval(updateProgress, 1000);
+                            pollInterval = setInterval(updateProgress, 2000);
                         }
-                    } else {
-                        if (pollInterval) {
-                            clearInterval(pollInterval);
-                            pollInterval = null;
-                        }
+                    } else if (pollInterval) {
+                        clearInterval(pollInterval);
+                        pollInterval = null;
                     }
                 })
                 .catch(error => {
                     console.error('Error fetching progress:', error);
                 });
         }
-        
+
+        function formatStatus(status) {
+            switch (status) {
+                case 'running':
+                    return 'Fetching activities...';
+                case 'complete':
+                    return '✅ Fetch complete';
+                case 'error':
+                    return '❌ Fetch failed';
+                default:
+                    return 'Idle';
+            }
+        }
+
+        function renderAthleteCards(athletes) {
+            const container = document.getElementById('athlete-progress-container');
+            if (!container) return;
+
+            if (!athletes || athletes.length === 0) {
+                container.innerHTML = '<p>No athletes selected.</p>';
+                return;
+            }
+
+            container.innerHTML = '';
+            athletes.forEach(athlete => {
+                const card = document.createElement('div');
+                card.className = 'athlete-progress-card';
+
+                const percent = athlete.total > 0
+                    ? Math.min(100, Math.round((athlete.current / athlete.total) * 100))
+                    : 0;
+                const detailText = athlete.status === 'fetching_list'
+                    ? `Building activity list (page ${athlete.list_progress?.current_page || 0})`
+                    : `${athlete.current || 0} / ${athlete.total || 0} activities`;
+
+                card.innerHTML = `
+                    <div class="athlete-progress-header">
+                        <div>
+                            <h3>${athlete.display_name || athlete.athlete_id}</h3>
+                            <p class="athlete-id">ID: ${athlete.athlete_id}</p>
+                        </div>
+                        <span class="status-badge status-${athlete.status || 'idle'}">${athlete.status || 'idle'}</span>
+                    </div>
+                    <div class="progress-bar-container small">
+                        <div class="progress-bar" style="width: ${percent}%;"></div>
+                    </div>
+                    <p class="progress-detail">${detailText}</p>
+                    <div class="athlete-activity-log"></div>
+                `;
+
+                const logContainer = card.querySelector('.athlete-activity-log');
+                const activities = (athlete.activities || []).slice().reverse();
+                if (activities.length === 0) {
+                    logContainer.innerHTML = '<p class="muted">No activity events yet.</p>';
+                } else {
+                    activities.slice(0, 5).forEach(activity => {
+                        const div = document.createElement('div');
+                        div.className = `activity-item ${activity.status}`;
+                        const statusIcon = activity.status === 'success'
+                            ? '✅'
+                            : activity.status === 'error'
+                                ? '❌'
+                                : activity.status === 'skipped'
+                                    ? '⏭️'
+                                    : '⏳';
+                        div.innerHTML = `
+                            <span class="activity-name">${activity.name || 'Activity ' + activity.id}</span>
+                            <span class="activity-status">${statusIcon}</span>
+                        `;
+                        logContainer.appendChild(div);
+                    });
+                }
+
+                container.appendChild(card);
+            });
+        }
+
+        function renderCombinedActivities(athletes) {
+            const activitiesContainer = document.getElementById('activities-container');
+            if (!activitiesContainer) return;
+
+            const combined = [];
+            (athletes || []).forEach(athlete => {
+                (athlete.activities || []).forEach(activity => {
+                    combined.push({
+                        ...activity,
+                        display_name: athlete.display_name || athlete.athlete_id
+                    });
+                });
+            });
+
+            if (combined.length === 0) {
+                activitiesContainer.innerHTML = '<p class="muted">No recent activity updates.</p>';
+                return;
+            }
+
+            const recent = combined.slice(-30).reverse();
+            activitiesContainer.innerHTML = '';
+            recent.forEach(activity => {
+                const div = document.createElement('div');
+                div.className = `activity-item ${activity.status}`;
+                const statusIcon = activity.status === 'success'
+                    ? '✅'
+                    : activity.status === 'error'
+                        ? '❌'
+                        : activity.status === 'skipped'
+                            ? '⏭️'
+                            : '⏳';
+                div.innerHTML = `
+                    <span class="activity-name">${activity.display_name}: ${activity.name || 'Activity ' + activity.id}</span>
+                    <span class="activity-status">${statusIcon}</span>
+                `;
+                activitiesContainer.appendChild(div);
+            });
+        }
+
         function updateUI(data) {
             const statusText = document.getElementById('status-text');
-            const progressBar = document.getElementById('progress-bar');
-            const progressText = document.getElementById('progress-text');
+            const statusDetail = document.getElementById('status-detail');
             const errorSection = document.getElementById('error-section');
             const errorMessage = document.getElementById('error-message');
-            const activitiesContainer = document.getElementById('activities-container');
-            
-            // Update status text
-            let statusMessage = '';
-            if (data.status === 'fetching_list') {
-                const listProgress = data.list_progress || {};
-                statusMessage = `Fetching activity list... (Page ${listProgress.current_page || 0}, Found ${listProgress.activities_found || 0} activities)`;
-            } else if (data.status === 'fetching_details') {
-                statusMessage = `Fetching activity details... (${data.current} / ${data.total})`;
-            } else if (data.status === 'idle') {
-                if (data.current > 0 && data.total > 0) {
-                    statusMessage = `Ready to resume (${data.current} / ${data.total} already fetched)`;
-                } else {
-                    statusMessage = 'Ready to fetch';
-                }
-            } else if (data.status === 'complete') {
-                statusMessage = '✅ Complete!';
-            } else if (data.status === 'error') {
-                statusMessage = '❌ Error occurred';
+            const startButton = document.getElementById('start-fetch-btn');
+
+            statusText.textContent = formatStatus(data.status);
+
+            const athleteArray = Object.values(data.athletes || {});
+
+            if (data.current_athlete) {
+                const currentAthlete =
+                    athleteArray.find(a => a.athlete_id === data.current_athlete) || {};
+                const name = currentAthlete.display_name || data.current_athlete;
+                statusDetail.textContent = `Currently fetching: ${name}`;
+            } else if (data.queue && data.queue.length > 0) {
+                statusDetail.textContent = `Queued athletes: ${data.queue.join(', ')}`;
             } else {
-                statusMessage = data.status;
+                statusDetail.textContent = '';
             }
-            statusText.textContent = statusMessage;
-            
-            // Update progress bar
-            let percentage = 0;
-            if (data.status === 'fetching_list') {
-                // Show list progress (rough estimate: assume max 10 pages for 1000 activities)
-                const listProgress = data.list_progress || {};
-                percentage = Math.min((listProgress.current_page || 0) / 10 * 100, 100);
-                progressText.textContent = `Page ${listProgress.current_page || 0} - Found ${listProgress.activities_found || 0} activities`;
-            } else if (data.total > 0) {
-                percentage = (data.current / data.total) * 100;
-                progressText.textContent = `${data.current} / ${data.total} activities (${Math.round(percentage)}%)`;
-            } else {
-                progressText.textContent = '0 / 0 activities';
-            }
-            progressBar.style.width = percentage + '%';
-            
-            // Show/hide error
+
+            renderAthleteCards(athleteArray);
+            renderCombinedActivities(athleteArray);
+
             if (data.status === 'error' && data.error) {
                 errorSection.style.display = 'block';
                 errorMessage.textContent = data.error;
             } else {
                 errorSection.style.display = 'none';
             }
-            
-            // Update activities list
-            if (data.activities && data.activities.length > 0) {
-                activitiesContainer.innerHTML = '';
-                // Show last 20 activities
-                const recentActivities = data.activities.slice(-20).reverse();
-                recentActivities.forEach(activity => {
-                    const div = document.createElement('div');
-                    div.className = `activity-item ${activity.status}`;
-                    let statusIcon = '⏳';
-                    if (activity.status === 'success') {
-                        statusIcon = '✅';
-                    } else if (activity.status === 'error') {
-                        statusIcon = '❌';
-                    } else if (activity.status === 'skipped') {
-                        statusIcon = '⏭️';
-                    }
-                    div.innerHTML = `
-                        <span class="activity-name">${activity.name || 'Activity ' + activity.id}</span>
-                        <span class="activity-status">${statusIcon}</span>
-                    `;
-                    activitiesContainer.appendChild(div);
-                });
+
+            if (startButton) {
+                startButton.disabled = data.status === 'running';
             }
         }
-        
-        function startFetch() {
-            fetch('/api/fetch', { method: 'POST' })
-                .then(response => response.json())
-                .then(data => {
-                    if (data.error) {
-                        alert('Error: ' + data.error);
-                    } else {
-                        document.getElementById('start-fetch-btn').style.display = 'none';
-                        updateProgress();
+
+        function startFetch(event) {
+            if (event) {
+                event.preventDefault();
+            }
+
+            const selected = Array.from(document.querySelectorAll('input[name="athlete_ids"]:checked')).map(
+                input => input.value
+            );
+
+            const payload = selected.length > 0 ? { athlete_ids: selected } : {};
+
+            fetch('/api/fetch', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify(payload),
+            })
+                .then(response => response.json().then(data => ({ ok: response.ok, data })))
+                .then(({ ok, data }) => {
+                    if (!ok || data.error) {
+                        alert(data.error || 'Failed to start fetch');
+                        return;
                     }
+                    updateProgress();
                 })
                 .catch(error => {
                     console.error('Error starting fetch:', error);
                     alert('Error starting fetch: ' + error);
                 });
         }
-        
-        // Start polling on page load
+
         updateProgress();
     </script>
 </body>

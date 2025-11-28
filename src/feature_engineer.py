@@ -173,6 +173,7 @@ def create_interval_features(
     df["interval_volume_km"] = 0.0
     df["interval_intensity_hr"] = None
     df["interval_pace_min_per_km"] = None
+    df["interval_avg_heartrate"] = None
     df["num_intervals"] = 0
 
     if intervals_df is not None and not intervals_df.empty:
@@ -193,15 +194,28 @@ def create_interval_features(
                 idx = df[df["activity_id"] == activity_id].index[0]
                 df.loc[idx, "has_intervals"] = 1
                 df.loc[idx, "num_intervals"] = interval.get("num_intervals", 0)
-                df.loc[idx, "interval_volume_km"] = interval.get(
-                    "total_interval_distance_km", 0
-                )
+                interval_volume = interval.get("total_interval_distance_km")
+                if pd.isna(interval_volume):
+                    interval_volume = 0
+                df.loc[idx, "interval_volume_km"] = interval_volume
 
                 # Interval pace (convert from m/s if needed)
-                avg_interval_speed = interval.get("average_interval_speed", 0)
+                avg_interval_speed = interval.get("average_interval_speed")
+                if (avg_interval_speed is None or avg_interval_speed == 0) and interval.get(
+                    "average_interval_pace_ms"
+                ):
+                    avg_interval_speed = interval.get("average_interval_pace_ms")
+
+                if avg_interval_speed is None:
+                    avg_interval_speed = 0
+
                 if avg_interval_speed > 0:
                     interval_pace = (1000 / avg_interval_speed) / 60  # min/km
                     df.loc[idx, "interval_pace_min_per_km"] = interval_pace
+
+                avg_interval_hr = interval.get("average_interval_heartrate")
+                if pd.notna(avg_interval_hr):
+                    df.loc[idx, "interval_avg_heartrate"] = avg_interval_hr
 
                 # Interval HR intensity (as % of threshold HR)
                 avg_interval_hr = interval.get("average_interval_heartrate")
@@ -284,6 +298,10 @@ def create_training_load_features(
         df[f"long_run_distance_{period}d"] = 0.0
         df[f"interval_volume_{period}d"] = 0.0
         df[f"avg_hr_{period}d"] = np.nan  # Use np.nan to keep numeric dtype
+        df[f"interval_avg_pace_{period}d"] = np.nan
+        df[f"interval_avg_hr_{period}d"] = np.nan
+
+    athlete_col = df.get("athlete_id")
 
     # Calculate rolling features for each activity
     for idx, row in df.iterrows():
@@ -300,12 +318,20 @@ def create_training_load_features(
             is_race_col = df.get(
                 "is_race", pd.Series([False] * len(df), index=df.index)
             )
+
+            athlete_mask = True
+            if athlete_col is not None and "athlete_id" in df.columns:
+                athlete_value = row.get("athlete_id")
+                if pd.isna(athlete_value):
+                    athlete_mask = pd.Series([False] * len(df), index=df.index)
+                else:
+                    athlete_mask = athlete_col == athlete_value
+
             recent_activities = df[
                 (df["start_date_dt"] > cutoff_date)
                 & (df["start_date_dt"] < activity_date)
-                & (
-                    is_race_col != True
-                )  # Exclude races from rolling calculations!  # noqa: E712
+                & ((is_race_col != True))  # noqa: E712
+                & athlete_mask
             ]
 
             if not recent_activities.empty:
@@ -358,6 +384,53 @@ def create_training_load_features(
                             "interval_volume_km"
                         ].sum()
 
+                    # Average interval pace (weighted by interval volume if available)
+                    if "interval_pace_min_per_km" in interval_activities.columns:
+                        valid_interval_pace = interval_activities[
+                            interval_activities["interval_pace_min_per_km"].notna()
+                            & (interval_activities["interval_pace_min_per_km"] > 0)
+                        ]
+                        if not valid_interval_pace.empty:
+                            if "interval_volume_km" in valid_interval_pace.columns:
+                                weights = valid_interval_pace["interval_volume_km"].fillna(0)
+                                total_weight = weights.sum()
+                                if total_weight > 0:
+                                    weighted_pace = (
+                                        valid_interval_pace["interval_pace_min_per_km"] * weights
+                                    ).sum() / total_weight
+                                else:
+                                    weighted_pace = valid_interval_pace[
+                                        "interval_pace_min_per_km"
+                                    ].mean()
+                            else:
+                                weighted_pace = valid_interval_pace[
+                                    "interval_pace_min_per_km"
+                                ].mean()
+                            df.loc[idx, f"interval_avg_pace_{period}d"] = weighted_pace
+
+                    # Average interval HR (weighted by interval volume if available)
+                    if "interval_avg_heartrate" in interval_activities.columns:
+                        valid_interval_hr = interval_activities[
+                            interval_activities["interval_avg_heartrate"].notna()
+                        ]
+                        if not valid_interval_hr.empty:
+                            if "interval_volume_km" in valid_interval_hr.columns:
+                                weights = valid_interval_hr["interval_volume_km"].fillna(0)
+                                total_weight = weights.sum()
+                                if total_weight > 0:
+                                    weighted_hr = (
+                                        valid_interval_hr["interval_avg_heartrate"] * weights
+                                    ).sum() / total_weight
+                                else:
+                                    weighted_hr = valid_interval_hr[
+                                        "interval_avg_heartrate"
+                                    ].mean()
+                            else:
+                                weighted_hr = valid_interval_hr[
+                                    "interval_avg_heartrate"
+                                ].mean()
+                            df.loc[idx, f"interval_avg_hr_{period}d"] = weighted_hr
+
     return df
 
 
@@ -365,10 +438,10 @@ def create_target_variables(activities_df: pd.DataFrame) -> pd.DataFrame:
     """Create target variables (best race times) for model training.
 
     Strategy: For each NON-RACE activity, the target is the time achieved in the
-    NEXT race (within 90 days). This represents: "Given my training at this point,
+    NEXT race (within 180 days). This represents: "Given my training at this point,
     what will my next race time be?"
 
-    Only activities within 90 days BEFORE a race get a target value.
+    Only activities within 180 days BEFORE a race get a target value.
     This creates a realistic prediction scenario.
 
     Targets:
@@ -388,6 +461,12 @@ def create_target_variables(activities_df: pd.DataFrame) -> pd.DataFrame:
     df["best_10k_time"] = np.nan
     df["best_half_marathon_time"] = np.nan
     df["best_marathon_time"] = np.nan
+    df["race_activity_id_10k"] = np.nan
+    df["race_activity_id_half"] = np.nan
+    df["race_activity_id_marathon"] = np.nan
+    df["race_date_10k"] = pd.NaT
+    df["race_date_half"] = pd.NaT
+    df["race_date_marathon"] = pd.NaT
 
     # Ensure we have date column
     if "start_date_dt" not in df.columns:
@@ -405,12 +484,27 @@ def create_target_variables(activities_df: pd.DataFrame) -> pd.DataFrame:
 
     # Map race types to target columns
     race_distances = {
-        "10K": "best_10k_time",
-        "Half Marathon": "best_half_marathon_time",
-        "Marathon": "best_marathon_time",
+        "10K": {
+            "target_col": "best_10k_time",
+            "race_id_col": "race_activity_id_10k",
+            "race_date_col": "race_date_10k",
+        },
+        "Half Marathon": {
+            "target_col": "best_half_marathon_time",
+            "race_id_col": "race_activity_id_half",
+            "race_date_col": "race_date_half",
+        },
+        "Marathon": {
+            "target_col": "best_marathon_time",
+            "race_id_col": "race_activity_id_marathon",
+            "race_date_col": "race_date_marathon",
+        },
     }
 
-    for race_type, target_col in race_distances.items():
+    for race_type, columns in race_distances.items():
+        target_col = columns["target_col"]
+        race_id_col = columns["race_id_col"]
+        race_date_col = columns["race_date_col"]
         type_races = race_activities[race_activities["race_type"] == race_type].copy()
 
         if type_races.empty:
@@ -419,19 +513,25 @@ def create_target_variables(activities_df: pd.DataFrame) -> pd.DataFrame:
         print(f"  {race_type}: Found {len(type_races)} races")
         type_races = type_races.sort_values("start_date_dt").reset_index(drop=True)
 
-        # For each race, assign its time to training activities in the preceding 90 days
+        # For each race, assign its time to training activities in the preceding 180 days
         for _, race in type_races.iterrows():
             race_date = race["start_date_dt"]
             race_time = race["moving_time"]
+            race_athlete = race.get("athlete_id")
 
-            # Find activities in the 90 days before this race
-            lookback_start = race_date - pd.Timedelta(days=90)
+            # Find activities in the 180 days before this race
+            lookback_start = race_date - pd.Timedelta(days=180)
 
             # Only assign to NON-RACE activities (we don't want races predicting themselves)
             preceding_activities = df[
                 (df["start_date_dt"] >= lookback_start)
                 & (df["start_date_dt"] < race_date)
                 & (df["is_race"] != True)  # noqa: E712
+                & (
+                    True
+                    if "athlete_id" not in df.columns
+                    else (df["athlete_id"] == race_athlete)
+                )
             ]
 
             # Assign this race's time as the target for these activities
@@ -440,9 +540,12 @@ def create_target_variables(activities_df: pd.DataFrame) -> pd.DataFrame:
                 current_target = df.at[idx, target_col]
                 if pd.isna(current_target) or race_time < current_target:
                     df.at[idx, target_col] = race_time
+                    df.at[idx, race_id_col] = race["activity_id"]
+                    df.at[idx, race_date_col] = race["start_date_dt"]
 
     # Report statistics
-    for race_type, target_col in race_distances.items():
+    for race_type, columns in race_distances.items():
+        target_col = columns["target_col"]
         non_null = df[target_col].notna().sum()
         if non_null > 0:
             min_time = df[target_col].min() / 60
@@ -486,6 +589,11 @@ def engineer_all_features(
     # Apply all feature engineering steps
     df = activities_df.copy()
 
+    if "athlete_id" not in df.columns:
+        df["athlete_id"] = "legacy"
+    else:
+        df["athlete_id"] = df["athlete_id"].fillna("legacy").astype(str)
+
     # 1. Time features
     df = create_time_features(df)
 
@@ -525,6 +633,7 @@ def get_feature_list() -> List[str]:
         "interval_volume_km",
         "interval_intensity_hr",
         "interval_pace_min_per_km",
+        "interval_avg_heartrate",
         "num_intervals",
         # Training load features (for 7, 14, 30, 90 days)
         "volume_km_7d",
@@ -551,6 +660,14 @@ def get_feature_list() -> List[str]:
         "interval_volume_14d",
         "interval_volume_30d",
         "interval_volume_90d",
+        "interval_avg_pace_7d",
+        "interval_avg_pace_14d",
+        "interval_avg_pace_30d",
+        "interval_avg_pace_90d",
+        "interval_avg_hr_7d",
+        "interval_avg_hr_14d",
+        "interval_avg_hr_30d",
+        "interval_avg_hr_90d",
         "avg_hr_7d",
         "avg_hr_14d",
         "avg_hr_30d",

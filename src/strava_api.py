@@ -3,7 +3,7 @@
 import requests
 import time
 from datetime import datetime
-from typing import Optional, Dict, Any
+from typing import Optional, Dict, Any, Callable
 from src.config import (
     STRAVA_CLIENT_ID,
     STRAVA_CLIENT_SECRET,
@@ -20,10 +20,19 @@ from src.config import (
 class StravaAPI:
     """Client for interacting with Strava API."""
 
-    def __init__(self):
-        self.access_token = STRAVA_ACCESS_TOKEN
-        self.refresh_token = STRAVA_REFRESH_TOKEN
-        self.token_expires_at = STRAVA_TOKEN_EXPIRES_AT
+    def __init__(
+        self,
+        access_token: Optional[str] = None,
+        refresh_token: Optional[str] = None,
+        token_expires_at: Optional[int] = None,
+        token_saver: Optional[
+            Callable[[str, str, Optional[int]], None]
+        ] = save_tokens_to_env,
+    ):
+        self.access_token = access_token or STRAVA_ACCESS_TOKEN
+        self.refresh_token = refresh_token or STRAVA_REFRESH_TOKEN
+        self.token_expires_at = token_expires_at or STRAVA_TOKEN_EXPIRES_AT
+        self.token_saver = token_saver
 
     def exchange_code_for_token(self, code: str) -> Dict[str, Any]:
         """Exchange authorization code for access and refresh tokens."""
@@ -43,11 +52,12 @@ class StravaAPI:
         expires_at = token_data.get(
             "expires_at", int(time.time()) + token_data.get("expires_in", 21600)
         )
-        save_tokens_to_env(
-            access_token=token_data["access_token"],
-            refresh_token=token_data["refresh_token"],
-            expires_at=expires_at,
-        )
+        if self.token_saver:
+            self.token_saver(
+                access_token=token_data["access_token"],
+                refresh_token=token_data["refresh_token"],
+                expires_at=expires_at,
+            )
 
         # Update instance variables
         self.access_token = token_data["access_token"]
@@ -77,11 +87,12 @@ class StravaAPI:
         expires_at = token_data.get(
             "expires_at", int(time.time()) + token_data.get("expires_in", 21600)
         )
-        save_tokens_to_env(
-            access_token=token_data["access_token"],
-            refresh_token=token_data["refresh_token"],
-            expires_at=expires_at,
-        )
+        if self.token_saver:
+            self.token_saver(
+                access_token=token_data["access_token"],
+                refresh_token=token_data["refresh_token"],
+                expires_at=expires_at,
+            )
 
         # Update instance variables
         self.access_token = token_data["access_token"]

@@ -1,27 +1,120 @@
 """Transform raw Strava activity data into structured DataFrames."""
 
 import json
+import statistics
 import pandas as pd
-from typing import Dict, List, Any, Optional
-from src.config import ACTIVITIES_DIR, PROCESSED_DATA_DIR
+from typing import Dict, List, Any, Optional, Tuple
+from src.config import (
+    ACTIVITIES_DIR,
+    PROCESSED_DATA_DIR,
+    RAW_DATA_DIR,
+    get_athlete_activities_dir,
+)
+
+MIN_INTERVAL_LAPS = 4
+MIN_FAST_LAPS = 2
+MIN_SLOW_LAPS = 1
+FAST_LAP_THRESHOLD = 0.9  # lap must be <= 90% of avg pace to count as fast
+SLOW_LAP_THRESHOLD = 1.1  # lap must be >= 110% of avg pace to count as recovery
+MAX_INTERVAL_DISTANCE_VARIATION = 0.5  # allow ±50% distance difference from median
+
+try:
+    from src.athlete_store import (
+        get_athlete as get_stored_athlete,
+        list_athletes as list_stored_athletes,
+    )
+except Exception:
+    get_stored_athlete = None
+    list_stored_athletes = None
 
 
-def load_activity_file(activity_id: int) -> Optional[Dict[str, Any]]:
+def load_activity_file(
+    activity_id: int,
+    athlete_id: Optional[str] = None,
+    activities_dir=None,
+) -> Optional[Dict[str, Any]]:
     """Load a single activity JSON file."""
-    activity_file = ACTIVITIES_DIR / f"{activity_id}.json"
-    if not activity_file.exists():
-        return None
+    candidate_paths = []
 
+    if activities_dir is not None:
+        candidate_paths.append(activities_dir / f"{activity_id}.json")
+
+    if athlete_id:
+        candidate_paths.append(
+            get_athlete_activities_dir(athlete_id) / f"{activity_id}.json"
+        )
+
+    # Legacy location
+    candidate_paths.append(ACTIVITIES_DIR / f"{activity_id}.json")
+
+    # Fallback: search other athlete directories
+    for subdir in RAW_DATA_DIR.iterdir():
+        if not subdir.is_dir():
+            continue
+        candidate_paths.append(subdir / "activities" / f"{activity_id}.json")
+
+    seen = set()
+    for path in candidate_paths:
+        if path in seen:
+            continue
+        seen.add(path)
+        if path.exists():
+            try:
+                with open(path, "r") as f:
+                    return json.load(f)
+            except Exception:
+                continue
+    return None
+
+
+def discover_activity_directories() -> List[Tuple[str, Any]]:
+    """Discover athlete-specific activity directories."""
+    directories: List[Tuple[str, Any]] = []
+
+    for child in RAW_DATA_DIR.iterdir():
+        if not child.is_dir() or child.name == "activities":
+            continue
+        activities_dir = child / "activities"
+        if activities_dir.exists():
+            directories.append((child.name, activities_dir))
+
+    legacy_id = "legacy"
+    if list_stored_athletes:
+        try:
+            athletes = list_stored_athletes(include_tokens=False)
+            if len(athletes) == 1:
+                candidate_id = str(athletes[0]["athlete_id"])
+                existing_ids = {ath_id for ath_id, _ in directories}
+                if candidate_id not in existing_ids:
+                    legacy_id = candidate_id
+        except Exception:
+            pass
+
+    if ACTIVITIES_DIR.exists():
+        directories.append((legacy_id, ACTIVITIES_DIR))
+
+    return directories
+
+
+def get_athlete_display_name(athlete_id: str) -> Optional[str]:
+    if not athlete_id or not get_stored_athlete:
+        return None
     try:
-        with open(activity_file, "r") as f:
-            return json.load(f)
+        record = get_stored_athlete(athlete_id, include_tokens=False)
+        if record:
+            return record.get("display_name")
     except Exception:
         return None
+    return None
 
 
-def extract_activity_fields(activity_data: Dict[str, Any]) -> Dict[str, Any]:
+def extract_activity_fields(
+    activity_data: Dict[str, Any],
+    athlete_id: Optional[str] = None,
+    athlete_name: Optional[str] = None,
+) -> Dict[str, Any]:
     """Extract activity-level fields from raw activity data."""
-    return {
+    record = {
         "activity_id": activity_data.get("id"),
         "name": activity_data.get("name", ""),
         "type": activity_data.get("type"),
@@ -48,9 +141,16 @@ def extract_activity_fields(activity_data: Dict[str, Any]) -> Dict[str, Any]:
         "gear_id": activity_data.get("gear_id"),
         "calories": activity_data.get("calories"),
     }
+    if athlete_id:
+        record["athlete_id"] = athlete_id
+    if athlete_name:
+        record["athlete_name"] = athlete_name
+    return record
 
 
-def extract_lap_data(activity_data: Dict[str, Any]) -> List[Dict[str, Any]]:
+def extract_lap_data(
+    activity_data: Dict[str, Any], athlete_id: Optional[str] = None
+) -> List[Dict[str, Any]]:
     """Extract lap/interval data from activity."""
     laps = activity_data.get("laps", [])
     activity_id = activity_data.get("id")
@@ -60,6 +160,7 @@ def extract_lap_data(activity_data: Dict[str, Any]) -> List[Dict[str, Any]]:
         lap_records.append(
             {
                 "activity_id": activity_id,
+                "athlete_id": athlete_id,
                 "lap_index": idx,
                 "distance": lap.get("distance", 0) / 1000,  # Convert to km
                 "elapsed_time": lap.get("elapsed_time", 0),
@@ -80,14 +181,14 @@ def extract_lap_data(activity_data: Dict[str, Any]) -> List[Dict[str, Any]]:
 
 def detect_interval_pattern(laps: List[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
     """Detect if laps form an interval workout pattern."""
-    if len(laps) < 4:  # Need at least 2 intervals + recoveries
+    if len(laps) < MIN_INTERVAL_LAPS:  # Need at least 2 intervals + recoveries
         return None
 
     # Calculate pace for each lap (convert m/s to min/km)
     lap_paces = []
     for lap in laps:
         speed_ms = lap.get("average_speed", 0)
-        if speed_ms > 0:
+        if speed_ms and speed_ms > 0:
             pace_min_per_km = (1000 / speed_ms) / 60  # min/km
             lap_paces.append(pace_min_per_km)
         else:
@@ -95,8 +196,11 @@ def detect_interval_pattern(laps: List[Dict[str, Any]]) -> Optional[Dict[str, An
 
     # Simple heuristic: look for alternating fast/slow pattern
     # This is a basic implementation - can be improved
-    if len(lap_paces) < 4:
+    valid_paces = [p for p in lap_paces if p is not None]
+    if len(valid_paces) < MIN_INTERVAL_LAPS:
         return None
+
+    avg_pace = sum(valid_paces) / len(valid_paces)
 
     # Check if there's a clear pattern of fast/slow
     fast_laps = []
@@ -105,52 +209,82 @@ def detect_interval_pattern(laps: List[Dict[str, Any]]) -> Optional[Dict[str, An
     for i, pace in enumerate(lap_paces):
         if pace is None:
             continue
-        # Compare with average pace
-        valid_paces = [p for p in lap_paces if p is not None]
-        if not valid_paces:
-            continue
-        avg_pace = sum(valid_paces) / len(valid_paces)
 
-        if pace < avg_pace * 0.9:  # 10% faster than average
+        if pace < avg_pace * FAST_LAP_THRESHOLD:  # 10% faster than average
             fast_laps.append(i + 1)
-        elif pace > avg_pace * 1.1:  # 10% slower than average
+        elif pace > avg_pace * SLOW_LAP_THRESHOLD:  # 10% slower than average
             slow_laps.append(i + 1)
 
-    if len(fast_laps) >= 2 and len(slow_laps) >= 1:
+    distance_pairs = [
+        (idx, laps[idx - 1].get("distance"))
+        for idx in fast_laps
+        if laps[idx - 1].get("distance") is not None
+        and laps[idx - 1].get("distance") > 0
+    ]
+    if distance_pairs:
+        distances = [
+            dist for _, dist in distance_pairs if dist is not None and dist > 0
+        ]
+        if distances:
+            median_distance = statistics.median(distances)
+            if median_distance and median_distance > 0:
+                filtered_fast = [
+                    idx
+                    for idx, dist in distance_pairs
+                    if dist is not None
+                    and abs(dist - median_distance) / median_distance
+                    <= MAX_INTERVAL_DISTANCE_VARIATION
+                ]
+                if len(filtered_fast) >= MIN_FAST_LAPS:
+                    fast_laps = filtered_fast
+
+    if len(fast_laps) >= MIN_FAST_LAPS and len(slow_laps) >= MIN_SLOW_LAPS:
         # Calculate interval metrics
         fast_lap_data = [laps[i - 1] for i in fast_laps if i <= len(laps)]
-        avg_interval_pace = (
-            sum([lap.get("average_speed", 0) for lap in fast_lap_data])
-            / len(fast_lap_data)
-            if fast_lap_data
-            else 0
+        speed_values = [
+            lap.get("average_speed", 0) or 0
+            for lap in fast_lap_data
+            if lap.get("average_speed")
+        ]
+        avg_interval_speed = (
+            sum(speed_values) / len(speed_values) if speed_values else 0
         )
-        avg_interval_hr = (
-            sum(
-                [
-                    lap.get("average_heartrate", 0)
-                    for lap in fast_lap_data
-                    if lap.get("average_heartrate")
-                ]
-            )
-            / len([lap for lap in fast_lap_data if lap.get("average_heartrate")])
-            if fast_lap_data
-            else None
+
+        hr_values = [
+            lap.get("average_heartrate")
+            for lap in fast_lap_data
+            if lap.get("average_heartrate") is not None
+        ]
+        avg_interval_hr = sum(hr_values) / len(hr_values) if hr_values else None
+
+        total_interval_distance = sum(
+            (lap.get("distance") or 0) for lap in fast_lap_data
+        )
+        total_interval_time = sum(
+            (lap.get("moving_time") or lap.get("elapsed_time") or 0)
+            for lap in fast_lap_data
         )
 
         return {
             "activity_id": laps[0].get("activity_id"),
+            "athlete_id": laps[0].get("athlete_id"),
             "num_intervals": len(fast_laps),
             "interval_lap_indices": fast_laps,
             "recovery_lap_indices": slow_laps,
-            "average_interval_pace_ms": avg_interval_pace,
+            # Keep legacy key plus explicit speed for clarity
+            "average_interval_pace_ms": avg_interval_speed or None,
+            "average_interval_speed": avg_interval_speed or None,
+            "total_interval_distance_km": total_interval_distance or 0.0,
+            "total_interval_time_s": total_interval_time or None,
             "average_interval_heartrate": avg_interval_hr,
         }
 
     return None
 
 
-def extract_hr_stream_data(activity_data: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+def extract_hr_stream_data(
+    activity_data: Dict[str, Any], athlete_id: Optional[str] = None
+) -> Optional[Dict[str, Any]]:
     """Extract and analyze heart rate stream data."""
     streams = activity_data.get("streams", {})
     hr_stream = streams.get("heartrate", {})
@@ -166,6 +300,7 @@ def extract_hr_stream_data(activity_data: Dict[str, Any]) -> Optional[Dict[str, 
 
     return {
         "activity_id": activity_id,
+        "athlete_id": athlete_id,
         "hr_samples": len(hr_data),
         "min_hr": min(hr_data),
         "max_hr": max(hr_data),
@@ -175,7 +310,9 @@ def extract_hr_stream_data(activity_data: Dict[str, Any]) -> Optional[Dict[str, 
 
 
 def calculate_hr_zones(
-    hr_data: Dict[str, Any], threshold_hr: Optional[int] = None
+    hr_data: Dict[str, Any],
+    threshold_hr: Optional[int] = None,
+    athlete_id: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Calculate time spent in each HR zone."""
     if not hr_data or "hr_data" not in hr_data:
@@ -217,6 +354,7 @@ def calculate_hr_zones(
 
     return {
         "activity_id": hr_data["activity_id"],
+        "athlete_id": athlete_id or hr_data.get("athlete_id"),
         **zone_counts,
         **zone_percentages,
     }
@@ -276,23 +414,39 @@ def identify_race_activity(
 
     # Compare pace to surrounding activities (last 10 and next 10)
     pace_comparison_done = False
+    reference_df = activities_df
     if (
         activities_df is not None
+        and "athlete_id" in activities_df.columns
+        and activity.get("athlete_id") is not None
+    ):
+        reference_df = activities_df[
+            activities_df["athlete_id"] == activity.get("athlete_id")
+        ].copy()
+        # Ensure consistent ordering so positional slicing works
+        if "start_date_dt" in reference_df.columns:
+            reference_df = reference_df.sort_values("start_date_dt", ascending=False)
+        elif "start_date" in reference_df.columns:
+            reference_df = reference_df.sort_values("start_date", ascending=False)
+        reference_df = reference_df.reset_index(drop=True)
+
+    if (
+        reference_df is not None
         and pace_min_per_km is not None
         and activity_id is not None
     ):
         try:
             # Find current activity index in sorted DataFrame
-            activity_idx = activities_df[
-                activities_df["activity_id"] == activity_id
+            activity_idx = reference_df[
+                reference_df["activity_id"] == activity_id
             ].index
 
             if len(activity_idx) > 0:
                 idx = activity_idx[0]
                 # Get last 10 and next 10 activities (excluding current)
                 start_idx = max(0, idx - 10)
-                end_idx = min(len(activities_df), idx + 11)
-                surrounding_activities = activities_df.iloc[start_idx:end_idx]
+                end_idx = min(len(reference_df), idx + 11)
+                surrounding_activities = reference_df.iloc[start_idx:end_idx]
 
                 # Exclude current activity
                 surrounding_activities = surrounding_activities[
@@ -423,81 +577,102 @@ def transform_all_activities(
     Returns:
         Dictionary of DataFrames (activities, laps, intervals, hr_zones)
     """
-    activities_dir = ACTIVITIES_DIR
-    if not activities_dir.exists():
+    activity_sources = discover_activity_directories()
+    if not activity_sources:
         return {}
 
-    # Get all activity files
-    activity_files = list(activities_dir.glob("*.json"))
-
-    activities_list = []
-    laps_list = []
-    intervals_list = []
-    hr_streams_list = []
-    hr_zones_list = []
+    activities_list: List[Dict[str, Any]] = []
+    laps_list: List[Dict[str, Any]] = []
+    intervals_list: List[Dict[str, Any]] = []
+    hr_streams_list: List[Dict[str, Any]] = []
+    hr_zones_list: List[Dict[str, Any]] = []
 
     stats = {
-        "total_activities": len(activity_files),
+        "total_activities": 0,
         "processed": 0,
         "with_laps": 0,
         "with_intervals": 0,
         "with_hr": 0,
         "races_identified": 0,
         "errors": 0,
+        "athletes_processed": len(activity_sources),
+        "per_athlete": {},
     }
 
-    for activity_file in activity_files:
-        try:
-            activity_id = int(activity_file.stem)
-            activity_data = load_activity_file(activity_id)
+    for athlete_id, activities_dir in activity_sources:
+        athlete_name = get_athlete_display_name(athlete_id) or (
+            "Primary Athlete" if athlete_id == "legacy" else athlete_id
+        )
+        per_athlete_stats = {
+            "files": 0,
+            "processed": 0,
+            "with_laps": 0,
+            "with_hr": 0,
+        }
+
+        for activity_file in activities_dir.glob("*.json"):
+            per_athlete_stats["files"] += 1
+            stats["total_activities"] += 1
+            try:
+                activity_id = int(activity_file.stem)
+            except ValueError:
+                stats["errors"] += 1
+                continue
+
+            activity_data = load_activity_file(
+                activity_id, athlete_id=athlete_id, activities_dir=activities_dir
+            )
 
             if not activity_data:
                 stats["errors"] += 1
                 continue
 
-            # Extract activity-level data
-            activity_fields = extract_activity_fields(activity_data)
+            try:
+                activity_fields = extract_activity_fields(
+                    activity_data, athlete_id=athlete_id, athlete_name=athlete_name
+                )
+                derived_metrics = calculate_derived_metrics(activity_fields)
+                activity_fields.update(derived_metrics)
 
-            # Calculate derived metrics first (needed for pace comparison)
-            derived_metrics = calculate_derived_metrics(activity_fields)
-            activity_fields.update(derived_metrics)
+                race_info = identify_race_activity(activity_fields)
+                activity_fields.update(race_info)
 
-            # Initial race identification (without pace comparison)
-            # We'll re-identify after all activities are sorted
-            race_info = identify_race_activity(activity_fields)
-            activity_fields.update(race_info)
+                activities_list.append(activity_fields)
 
-            activities_list.append(activity_fields)
+                laps = extract_lap_data(activity_data, athlete_id=athlete_id)
+                if laps:
+                    stats["with_laps"] += 1
+                    per_athlete_stats["with_laps"] += 1
+                    laps_list.extend(laps)
 
-            # Extract lap data
-            laps = extract_lap_data(activity_data)
-            if laps:
-                stats["with_laps"] += 1
-                laps_list.extend(laps)
+                    interval_pattern = detect_interval_pattern(laps)
+                    if interval_pattern:
+                        interval_pattern["athlete_id"] = athlete_id
+                        stats["with_intervals"] += 1
+                        intervals_list.append(interval_pattern)
 
-                # Try to detect interval pattern
-                interval_pattern = detect_interval_pattern(laps)
-                if interval_pattern:
-                    stats["with_intervals"] += 1
-                    intervals_list.append(interval_pattern)
+                hr_stream = extract_hr_stream_data(activity_data, athlete_id=athlete_id)
+                if hr_stream:
+                    stats["with_hr"] += 1
+                    per_athlete_stats["with_hr"] += 1
+                    hr_streams_list.append(hr_stream)
 
-            # Extract HR stream data
-            hr_stream = extract_hr_stream_data(activity_data)
-            if hr_stream:
-                stats["with_hr"] += 1
-                hr_streams_list.append(hr_stream)
+                    hr_zones = calculate_hr_zones(hr_stream, athlete_id=athlete_id)
+                    if hr_zones:
+                        hr_zones_list.append(hr_zones)
 
-                # Calculate HR zones (without threshold HR for now)
-                hr_zones = calculate_hr_zones(hr_stream)
-                if hr_zones:
-                    hr_zones_list.append(hr_zones)
+                stats["processed"] += 1
+                per_athlete_stats["processed"] += 1
 
-            stats["processed"] += 1
+            except ZeroDivisionError:
+                stats["errors"] += 1
+                continue
+            except Exception as e:
+                print(f"Error processing {activity_file}: {e}")
+                stats["errors"] += 1
+                continue
 
-        except Exception as e:
-            print(f"Error processing {activity_file}: {e}")
-            stats["errors"] += 1
-            continue
+        stats["per_athlete"][athlete_id] = per_athlete_stats
 
     # Create DataFrames
     dataframes = {}
@@ -523,6 +698,7 @@ def transform_all_activities(
             activities_df = activities_df.sort_values(
                 "start_date", ascending=False, na_position="last"
             )
+        activities_df = activities_df.reset_index(drop=True)
 
         # Second pass: Re-identify races with pace comparison
         # Reset race identification stats

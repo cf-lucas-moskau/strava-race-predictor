@@ -16,6 +16,9 @@ RAW_DATA_DIR = DATA_DIR / "raw"
 PROCESSED_DATA_DIR = DATA_DIR / "processed"
 MODELS_DIR = DATA_DIR / "models"
 ACTIVITIES_DIR = RAW_DATA_DIR / "activities"
+ATHLETES_DIR = DATA_DIR / "athletes"
+ATHLETE_TOKENS_FILE = ATHLETES_DIR / "tokens.json"
+MODEL_HISTORY_DIR = MODELS_DIR / "history"
 
 # Create directories if they don't exist
 for directory in [
@@ -24,6 +27,8 @@ for directory in [
     PROCESSED_DATA_DIR,
     MODELS_DIR,
     ACTIVITIES_DIR,
+    ATHLETES_DIR,
+    MODEL_HISTORY_DIR,
 ]:
     directory.mkdir(parents=True, exist_ok=True)
 
@@ -108,3 +113,22 @@ def save_tokens_to_env(access_token, refresh_token, expires_at):
 
     # Reload environment
     load_dotenv(override=True)
+
+
+def get_athlete_raw_dir(athlete_id: str) -> Path:
+    """Return the raw data directory for a specific athlete."""
+    athlete_dir = RAW_DATA_DIR / str(athlete_id)
+    athlete_dir.mkdir(parents=True, exist_ok=True)
+    return athlete_dir
+
+
+def get_athlete_activity_list_file(athlete_id: str) -> Path:
+    """Return path to the cached activity list for an athlete."""
+    return get_athlete_raw_dir(athlete_id) / "activity_list.json"
+
+
+def get_athlete_activities_dir(athlete_id: str) -> Path:
+    """Return directory containing per-activity JSON for an athlete."""
+    activities_dir = get_athlete_raw_dir(athlete_id) / "activities"
+    activities_dir.mkdir(parents=True, exist_ok=True)
+    return activities_dir

@@ -1,0 +1,421 @@
+<!DOCTYPE html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Model History - Strava ML</title>
+    <link
+      rel="stylesheet"
+      href="{{ url_for('static', filename='style.css') }}"
+    />
+  </head>
+  <body>
+    <div class="container">
+      <h1>📈 Model Training History</h1>
+      <p class="subtitle">
+        Review saved training runs, inspect metrics, and compare predicted vs actual race outcomes.
+      </p>
+
+      <div class="card">
+        <div class="card-header">
+          <h2>Saved Runs</h2>
+          <div class="button-group">
+            <a href="{{ url_for('index') }}" class="button secondary">Back to Home</a>
+          </div>
+        </div>
+        <div id="history-list" class="history-list"></div>
+      </div>
+
+      <div id="model-detail-card" class="card" style="display: none;">
+        <div class="card-header">
+          <h2 id="model-title">Model Details</h2>
+          <p id="model-subtitle" class="muted"></p>
+        </div>
+
+        <div id="model-meta" class="model-meta-grid"></div>
+
+        <div id="athlete-select-wrapper" class="form-grid" style="display: none;">
+          <label>
+            Athlete Timeline
+            <select id="athlete-select"></select>
+          </label>
+        </div>
+
+        <div class="chart-card">
+          <div class="chart-card__header">
+            <h3>Prediction vs Actual</h3>
+            <p class="muted">Showing test split results (minutes). Hover for details.</p>
+          </div>
+          <canvas id="prediction-chart" width="900" height="360"></canvas>
+        </div>
+
+        <div class="table-container">
+          <table class="data-table" id="prediction-table">
+            <thead>
+              <tr>
+                <th>#</th>
+                <th>Date</th>
+                <th>Split</th>
+                <th>Predicted Pace</th>
+                <th>Actual Pace</th>
+                <th>Error</th>
+                <th>Race</th>
+              </tr>
+            </thead>
+            <tbody></tbody>
+          </table>
+        </div>
+      </div>
+    </div>
+
+    <script>
+      let historyModels = [];
+      let selectedModelId = null;
+      let currentModel = null;
+      let groupedPredictions = {};
+
+      function loadHistory() {
+        fetch("/api/models/history")
+          .then((response) => response.json())
+          .then((data) => {
+            historyModels = data.models || [];
+            renderHistoryList();
+            if (historyModels.length > 0) {
+              selectModel(historyModels[0].id);
+            }
+          })
+          .catch((error) => {
+            console.error("Failed to load history", error);
+            const list = document.getElementById("history-list");
+            list.innerHTML =
+              '<p class="error">Unable to load history. Check console for details.</p>';
+          });
+      }
+
+      function renderHistoryList() {
+        const list = document.getElementById("history-list");
+        if (!historyModels.length) {
+          list.innerHTML = "<p>No model runs recorded yet.</p>";
+          return;
+        }
+
+        list.innerHTML = historyModels
+          .map(
+            (run) => `
+          <button class="history-card ${run.id === selectedModelId ? "active" : ""}" data-id="${run.id}">
+            <div>
+              <h3>${run.target_distance}</h3>
+              <p class="muted">${formatDate(run.trained_at)}</p>
+            </div>
+            <div class="history-card__stats">
+              <span>${run.model_type}</span>
+              <span>${formatMinutes(run.metrics?.test?.mae_minutes)} MAE</span>
+            </div>
+          </button>
+        `
+          )
+          .join("");
+
+        list.querySelectorAll(".history-card").forEach((btn) => {
+          btn.addEventListener("click", () => {
+            const id = btn.getAttribute("data-id");
+            selectModel(id);
+          });
+        });
+      }
+
+      function selectModel(id) {
+        if (!id) return;
+        selectedModelId = id;
+        renderHistoryList();
+        fetch(`/api/models/history/${id}`)
+          .then((response) => {
+            if (!response.ok) throw new Error("History not found");
+            return response.json();
+          })
+          .then((data) => renderModelDetail(data))
+          .catch((error) => {
+            console.error("Failed to load model detail", error);
+          });
+      }
+
+      function renderModelDetail(data) {
+        currentModel = data;
+        const card = document.getElementById("model-detail-card");
+        const title = document.getElementById("model-title");
+        const subtitle = document.getElementById("model-subtitle");
+        const meta = document.getElementById("model-meta");
+        const athleteWrapper = document.getElementById("athlete-select-wrapper");
+        const athleteSelect = document.getElementById("athlete-select");
+
+        card.style.display = "block";
+        title.textContent = `${data.target_distance} • ${data.model_type}`;
+        subtitle.textContent = `Run on ${formatDate(data.trained_at)}`;
+
+        meta.innerHTML = `
+          <div>
+            <p class="muted">Test MAE</p>
+            <p class="stat-value">${formatMinutes(
+              data.metrics?.test?.mae_minutes
+            )}</p>
+          </div>
+          <div>
+            <p class="muted">Test R²</p>
+            <p class="stat-value">${(
+              data.metrics?.test?.r2 ?? 0
+            ).toFixed(3)}</p>
+          </div>
+          <div>
+            <p class="muted">Samples</p>
+            <p class="stat-value">${data.n_train || 0} / ${
+          data.n_test || 0
+        }</p>
+          </div>
+          <div>
+            <p class="muted">Athletes</p>
+            <p class="stat-value">${data.unique_athletes || "-"}</p>
+          </div>
+        `;
+
+        const predictions = (data.predictions || []).filter(
+          (p) => p.predicted_seconds && p.actual_seconds
+        );
+
+        if (!predictions.length) {
+          athleteWrapper.style.display = "none";
+          renderChart([]);
+          renderPredictionTable([]);
+          return;
+        }
+
+        groupedPredictions = predictions.reduce((acc, entry) => {
+          const athleteId = entry.athlete_id || "unknown";
+          if (!acc[athleteId]) {
+            acc[athleteId] = [];
+          }
+          acc[athleteId].push(entry);
+          return acc;
+        }, {});
+
+        const athleteIds = Object.keys(groupedPredictions);
+        athleteIds.sort((a, b) => {
+          const nameA =
+            groupedPredictions[a][0].athlete_name || groupedPredictions[a][0].athlete_id;
+          const nameB =
+            groupedPredictions[b][0].athlete_name || groupedPredictions[b][0].athlete_id;
+          return (nameA || "").localeCompare(nameB || "");
+        });
+
+        athleteWrapper.style.display = "block";
+        athleteSelect.innerHTML = athleteIds
+          .map((athleteId) => {
+            const label =
+              groupedPredictions[athleteId][0].athlete_name || athleteId || "Unknown";
+            return `<option value="${athleteId}">${label}</option>`;
+          })
+          .join("");
+
+        athleteSelect.onchange = (event) => {
+          renderAthleteView(event.target.value);
+        };
+
+        const firstAthlete = athleteIds[0];
+        renderAthleteView(firstAthlete);
+      }
+
+      function renderAthleteView(athleteId) {
+        if (!currentModel || !groupedPredictions[athleteId]) {
+          renderChart([]);
+          renderPredictionTable([]);
+          return;
+        }
+
+        const distanceKm =
+          currentModel.target_distance_km ||
+          distanceForTarget(currentModel.target_distance);
+
+        const dataset = groupedPredictions[athleteId]
+          .slice()
+          .sort((a, b) => {
+            const dateA = parseDate(a.activity_date) || parseDate(a.race_date) || 0;
+            const dateB = parseDate(b.activity_date) || parseDate(b.race_date) || 0;
+            return dateA - dateB;
+          })
+          .map((entry, index) => ({
+            ...entry,
+            index: index + 1,
+          }));
+
+        renderChart(dataset, distanceKm);
+        renderPredictionTable(dataset, distanceKm);
+      }
+
+      function renderChart(predictions, distanceKm) {
+        const canvas = document.getElementById("prediction-chart");
+        const ctx = canvas.getContext("2d");
+        ctx.clearRect(0, 0, canvas.width, canvas.height);
+
+        if (!predictions.length) {
+          ctx.fillStyle = "#666";
+          ctx.fillText("No prediction data available", 20, 40);
+          return;
+        }
+
+        const padding = 50;
+        const chartWidth = canvas.width - padding * 2;
+        const chartHeight = canvas.height - padding * 2;
+        const stepX =
+          predictions.length > 1 ? chartWidth / (predictions.length - 1) : chartWidth / 2;
+
+        const points = predictions.map((entry) => {
+          const predictedPace = paceMinutes(entry.predicted_seconds, distanceKm);
+          const actualPace = paceMinutes(entry.actual_seconds, distanceKm);
+          return {
+            index: entry.index,
+            label:
+              entry.activity_date ||
+              entry.race_date ||
+              `Point ${entry.index}`,
+            predictedPace,
+            actualPace,
+          };
+        });
+
+        const paceValues = points.flatMap((p) => [p.predictedPace, p.actualPace]).filter(isFinite);
+        const minPace = Math.min(...paceValues);
+        const maxPace = Math.max(...paceValues);
+        const paceRange = Math.max(maxPace - minPace, 0.1);
+
+        const yForPace = (pace) =>
+          padding +
+          ((maxPace - pace) / paceRange) * chartHeight;
+
+        ctx.strokeStyle = "#ddd";
+        ctx.beginPath();
+        ctx.moveTo(padding, padding);
+        ctx.lineTo(padding, canvas.height - padding);
+        ctx.lineTo(canvas.width - padding, canvas.height - padding);
+        ctx.stroke();
+
+        const drawLine = (color, getter) => {
+          ctx.strokeStyle = color;
+          ctx.lineWidth = 2;
+          ctx.beginPath();
+          points.forEach((point, idx) => {
+            const x = padding + idx * stepX;
+            const y = yForPace(getter(point));
+            if (idx === 0) ctx.moveTo(x, y);
+            else ctx.lineTo(x, y);
+            ctx.fillStyle = color;
+            ctx.beginPath();
+            ctx.arc(x, y, 3, 0, 2 * Math.PI);
+            ctx.fill();
+          });
+          ctx.stroke();
+        };
+
+        drawLine("#667eea", (point) => point.predictedPace);
+        drawLine("#ff9800", (point) => point.actualPace);
+
+        ctx.fillStyle = "#333";
+        ctx.font = "12px sans-serif";
+        ctx.fillText("Blue: Predicted pace, Orange: Actual pace (min/km)", padding, padding - 15);
+      }
+
+      function renderPredictionTable(predictions, distanceKm) {
+        const tbody = document.querySelector("#prediction-table tbody");
+        if (!predictions.length) {
+          tbody.innerHTML =
+            '<tr><td colspan="7" class="muted">No prediction data yet.</td></tr>';
+          return;
+        }
+
+        tbody.innerHTML = predictions
+          .map((entry) => {
+            const raceLink = entry.race_activity_id
+              ? `<a href="https://www.strava.com/activities/${entry.race_activity_id}" target="_blank" rel="noopener">Race</a>`
+              : "—";
+            const activityDate = formatDate(entry.activity_date) || formatDate(entry.race_date);
+            const predictedPace = paceMinutes(entry.predicted_seconds, distanceKm);
+            const actualPace = paceMinutes(entry.actual_seconds, distanceKm);
+            const paceDiff =
+              predictedPace && actualPace ? predictedPace - actualPace : null;
+            return `
+              <tr>
+                <td>${entry.index}</td>
+                <td>${activityDate || "N/A"}</td>
+                <td>${entry.split}</td>
+                <td>${formatPace(predictedPace)}</td>
+                <td>${formatPace(actualPace)}</td>
+                <td class="${paceDiff !== null && paceDiff > 0 ? "text-warn" : "text-good"}">
+                  ${formatPace(paceDiff, true)}
+                </td>
+                <td>${raceLink}</td>
+              </tr>
+            `;
+          })
+          .join("");
+      }
+
+      function formatMinutes(value, includeSign) {
+        if (value === null || value === undefined || isNaN(value)) return "—";
+        const minutes = Number(value);
+        const sign = includeSign ? (minutes >= 0 ? "+" : "−") : "";
+        const absValue = Math.abs(minutes);
+        const whole = Math.floor(absValue);
+        const seconds = Math.round((absValue - whole) * 60);
+        return `${sign}${whole}:${seconds.toString().padStart(2, "0")}`;
+      }
+
+      function formatDate(value) {
+        if (!value) return "Unknown date";
+        try {
+          return new Date(value).toLocaleString();
+        } catch (err) {
+          return value;
+        }
+      }
+
+      function parseDate(value) {
+        if (!value) return null;
+        try {
+          return new Date(value).getTime();
+        } catch (err) {
+          return null;
+        }
+      }
+
+      function distanceForTarget(target) {
+        switch (target) {
+          case "10K":
+            return 10;
+          case "Half Marathon":
+            return 21.0975;
+          case "Marathon":
+            return 42.195;
+          default:
+            return null;
+        }
+      }
+
+      function paceMinutes(seconds, distanceKm) {
+        if (!seconds || !distanceKm) return null;
+        const paceSecondsPerKm = seconds / distanceKm;
+        return paceSecondsPerKm / 60;
+      }
+
+      function formatPace(minutesValue, includeSign) {
+        if (minutesValue === null || minutesValue === undefined || isNaN(minutesValue))
+          return "—";
+        const sign = includeSign ? (minutesValue >= 0 ? "+" : "−") : "";
+        const absValue = Math.abs(minutesValue);
+        const whole = Math.floor(absValue);
+        const seconds = Math.round((absValue - whole) * 60);
+        return `${sign}${whole}:${seconds.toString().padStart(2, "0")} /km`;
+      }
+
+      window.addEventListener("load", loadHistory);
+    </script>
+  </body>
+</html>
+

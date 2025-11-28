@@ -20,6 +20,63 @@
         <div id="auth-buttons"></div>
       </div>
 
+      <div id="athlete-card" class="card" style="display: none">
+        <h2>Manage Athlete Tokens</h2>
+        <p class="subtitle">
+          Add Strava access tokens for each athlete you want to fetch.
+        </p>
+        <form id="add-athlete-form">
+          <div class="form-grid">
+            <label>
+              Display Name (optional)
+              <input
+                type="text"
+                id="athlete-label"
+                name="label"
+                placeholder="e.g. Lucas"
+              />
+            </label>
+            <label>
+              Access Token
+              <textarea
+                id="athlete-access"
+                name="access_token"
+                rows="3"
+                placeholder="Paste access token"
+                required
+              ></textarea>
+            </label>
+            <label>
+              Refresh Token
+              <textarea
+                id="athlete-refresh"
+                name="refresh_token"
+                rows="3"
+                placeholder="Paste refresh token"
+                required
+              ></textarea>
+            </label>
+            <label>
+              Expires At (optional Unix timestamp)
+              <input
+                type="number"
+                id="athlete-expires"
+                name="expires_at"
+                placeholder="e.g. 1732147200"
+              />
+            </label>
+          </div>
+          <div class="button-group">
+            <button type="submit" class="button primary">
+              Save Athlete Tokens
+            </button>
+            <span id="athlete-status" class="status-text"></span>
+          </div>
+        </form>
+
+        <div id="athlete-list" class="athlete-list"></div>
+      </div>
+
       <div class="info">
         <h3>How it works:</h3>
         <ol>
@@ -31,13 +88,16 @@
     </div>
 
     <script>
-      // Check authentication status on page load
-      async function checkAuthStatus() {
-        const authCard = document.getElementById("auth-card");
-        const authTitle = document.getElementById("auth-title");
-        const authMessage = document.getElementById("auth-message");
-        const authButtons = document.getElementById("auth-buttons");
+      const authCard = document.getElementById("auth-card");
+      const authTitle = document.getElementById("auth-title");
+      const authMessage = document.getElementById("auth-message");
+      const authButtons = document.getElementById("auth-buttons");
+      const athleteCard = document.getElementById("athlete-card");
+      const athleteListEl = document.getElementById("athlete-list");
+      const athleteStatus = document.getElementById("athlete-status");
+      const addAthleteForm = document.getElementById("add-athlete-form");
 
+      async function checkAuthStatus() {
         try {
           const response = await fetch("/api/auth-status");
           const data = await response.json();
@@ -45,22 +105,23 @@
           authCard.style.display = "block";
 
           if (data.authenticated) {
-            authTitle.textContent = "✅ Connected to Strava";
+            authTitle.textContent = "✅ Athletes Connected";
             authMessage.textContent =
-              "Your Strava account is connected. You can now fetch your activities.";
+              "Select any athlete below to fetch their activities.";
             authButtons.innerHTML = `
               <div class="button-group">
-                <a href="{{ url_for('progress') }}" class="button primary">Start Fetching Activities</a>
+                <a href="{{ url_for('progress') }}" class="button primary">Open Fetch Console</a>
                 <a href="{{ url_for('dashboard') }}" class="button primary">View Dashboard</a>
-                <a href="{{ url_for('auth') }}" class="button secondary">Reconnect Account</a>
+                <a href="{{ url_for('models_page') }}" class="button secondary">Model History</a>
+                <a href="{{ url_for('auth') }}" class="button secondary">Add via OAuth</a>
               </div>
             `;
           } else {
             authTitle.textContent = "Connect Your Strava Account";
             authMessage.textContent =
-              "To get started, connect your Strava account to fetch your activity data.";
+              "Add athlete tokens manually or use OAuth to create the first connection.";
             authButtons.innerHTML = `
-              <a href="{{ url_for('auth') }}" class="button primary">Connect Strava</a>
+              <a href="{{ url_for('auth') }}" class="button primary">Connect via Strava OAuth</a>
             `;
           }
         } catch (error) {
@@ -75,8 +136,160 @@
         }
       }
 
-      // Check auth status when page loads
+      function renderAthleteList(athletes) {
+        if (!athleteListEl) return;
+        if (!athletes || athletes.length === 0) {
+          athleteListEl.innerHTML =
+            "<p>No athletes saved yet. Add one using the form above.</p>";
+          return;
+        }
+
+        const table = document.createElement("table");
+        table.className = "athlete-table";
+        const thead = document.createElement("thead");
+        thead.innerHTML = `
+          <tr>
+            <th>Name</th>
+            <th>Athlete ID</th>
+            <th>Last Updated</th>
+            <th>Expires</th>
+            <th>Status</th>
+            <th>Actions</th>
+          </tr>
+        `;
+        table.appendChild(thead);
+
+        const tbody = document.createElement("tbody");
+        athletes.forEach((athlete) => {
+          const tr = document.createElement("tr");
+          const expiresDate = athlete.expires_at
+            ? new Date(athlete.expires_at * 1000).toLocaleString()
+            : "Unknown";
+          let status = "Ready";
+          if (athlete.last_error) {
+            status = `Error: ${athlete.last_error}`;
+          } else if (athlete.last_success_at) {
+            status = `OK @ ${new Date(
+              athlete.last_success_at
+            ).toLocaleString()}`;
+          }
+
+          tr.innerHTML = `
+            <td>${athlete.display_name || "Unnamed"}</td>
+            <td><code>${athlete.athlete_id}</code></td>
+            <td>${
+              athlete.updated_at
+                ? new Date(athlete.updated_at).toLocaleString()
+                : "—"
+            }</td>
+            <td>${expiresDate}</td>
+            <td>${status}</td>
+            <td></td>
+          `;
+
+          const actionsCell = tr.querySelector("td:last-child");
+          const deleteBtn = document.createElement("button");
+          deleteBtn.className = "button secondary small";
+          deleteBtn.textContent = "Remove";
+          deleteBtn.addEventListener("click", () =>
+            deleteAthlete(athlete.athlete_id)
+          );
+          actionsCell.appendChild(deleteBtn);
+
+          tbody.appendChild(tr);
+        });
+
+        table.appendChild(tbody);
+        athleteListEl.innerHTML = "";
+        athleteListEl.appendChild(table);
+      }
+
+      async function loadAthletes() {
+        if (!athleteCard) return;
+        try {
+          const response = await fetch("/api/athletes");
+          const data = await response.json();
+          athleteCard.style.display = "block";
+          renderAthleteList(data.athletes || []);
+        } catch (error) {
+          console.error("Failed to load athletes", error);
+          athleteListEl.innerHTML =
+            "<p class='error'>Unable to load athletes. Please try again.</p>";
+        }
+      }
+
+      async function deleteAthlete(athleteId) {
+        if (!athleteId) return;
+        const confirmed = confirm(
+          "Are you sure you want to remove this athlete?"
+        );
+        if (!confirmed) {
+          return;
+        }
+
+        try {
+          const response = await fetch(`/api/athletes/${athleteId}`, {
+            method: "DELETE",
+          });
+          if (!response.ok) {
+            const data = await response.json();
+            alert(data.error || "Failed to remove athlete");
+            return;
+          }
+          loadAthletes();
+          checkAuthStatus();
+        } catch (error) {
+          console.error("Failed to delete athlete", error);
+          alert("Unable to remove athlete. Please try again.");
+        }
+      }
+
+      if (addAthleteForm) {
+        addAthleteForm.addEventListener("submit", async (event) => {
+          event.preventDefault();
+          if (athleteStatus) {
+            athleteStatus.textContent = "Saving...";
+          }
+
+          const payload = {
+            label: document.getElementById("athlete-label").value,
+            access_token: document.getElementById("athlete-access").value,
+            refresh_token: document.getElementById("athlete-refresh").value,
+            expires_at: document.getElementById("athlete-expires").value,
+          };
+
+          try {
+            const response = await fetch("/api/athletes", {
+              method: "POST",
+              headers: {
+                "Content-Type": "application/json",
+              },
+              body: JSON.stringify(payload),
+            });
+
+            const data = await response.json();
+            if (!response.ok) {
+              throw new Error(data.error || "Failed to save athlete");
+            }
+
+            addAthleteForm.reset();
+            if (athleteStatus) {
+              athleteStatus.textContent = "Saved!";
+              setTimeout(() => (athleteStatus.textContent = ""), 2000);
+            }
+            loadAthletes();
+            checkAuthStatus();
+          } catch (error) {
+            console.error("Failed to save athlete", error);
+            if (athleteStatus) {
+              athleteStatus.textContent = error.message;
+            }
+          }
+        });
+      }
+
       checkAuthStatus();
+      loadAthletes();
     </script>
   </body>
 </html>

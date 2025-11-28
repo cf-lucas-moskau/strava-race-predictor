@@ -34,6 +34,7 @@ ENV/
 data/raw/
 data/processed/
 data/models/
+data/athletes/
 *.json
 *.csv
 *.pkl
